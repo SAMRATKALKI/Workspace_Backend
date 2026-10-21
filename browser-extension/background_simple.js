@@ -7,6 +7,7 @@ class WorkSpaceMonitor {
         this.blockedCount = 0;
         this.blockingTimers = new Map(); // Track countdown timers
         this.monitoringTimers = new Map(); // Track monitoring timers
+        this.processingTabs = new Set(); // Layer 1: prevent duplicate enforcement
         
         // Camera monitoring
         this.cameraMonitoring = false;
@@ -18,7 +19,70 @@ class WorkSpaceMonitor {
         
         // Session tracking
         this.blockedSitesList = [];
-        
+
+        // Layer 1: Deterministic domain classification (local, no AI, no backend)
+        this.blockedDomains = new Set([
+            // Social Media
+            'instagram.com', 'facebook.com', 'x.com', 'twitter.com', 'threads.net',
+            'snapchat.com', 'pinterest.com', 'tumblr.com', 'mastodon.social',
+            'bsky.app', 'bluesky.social', 'truthsocial.com',
+            // Short-form Video
+            'tiktok.com', 'likee.com', 'likee.video', 'kwai.com', 'sharechat.com',
+            'mojapp.in', 'chingari.io', 'roposo.com',
+            // Social/Community (distraction-heavy)
+            'reddit.com', '4chan.org', '9gag.com', 'memedroid.com', 'memecenter.com',
+            'knowyourmeme.com', 'cheezburger.com', 'thechive.com', 'boredpanda.com',
+            'failblog.org', 'imgur.com', 'giphy.com', 'tenor.com', 'ifunny.co',
+            // Streaming/Video
+            'netflix.com', 'primevideo.com', 'amazonprimevideo.com', 'hotstar.com',
+            'disneyplus.com', 'disneyplus.in', 'hulu.com', 'max.com', 'hbomax.com',
+            'peacocktv.com', 'paramountplus.com', 'sonyliv.com', 'zee5.com',
+            'jiocinema.com', 'voot.com', 'altbalaji.com', 'mxplayer.in', 'erosnow.com',
+            // Live Streaming
+            'twitch.tv', 'vimeo.com', 'dailymotion.com', 'bilibili.com', 'rumble.com',
+            'kick.com', 'odysee.com', 'metacafe.com', 'veoh.com',
+            // Audio/Music
+            'spotify.com', 'soundcloud.com', 'deezer.com', 'tidal.com', 'pandora.com',
+            'gaana.com', 'jiosaavn.com', 'wynk.in', 'hungama.com',
+            // Gaming
+            'steampowered.com', 'epicgames.com', 'roblox.com', 'minecraft.net',
+            'playstation.com', 'xbox.com', 'nintendo.com', 'ea.com', 'riotgames.com',
+            'leagueoflegends.com', 'battle.net', 'itch.io', 'gog.com', 'miniclip.com',
+            'kongregate.com', 'poki.com', 'crazygames.com',
+            // Sports
+            'espn.com', 'espncricinfo.com', 'cricbuzz.com', 'sportskeeda.com',
+            'goal.com', 'skysports.com', 'bleacherreport.com', 'nba.com', 'nfl.com',
+            // Shopping
+            'amazon.in', 'amazon.com', 'flipkart.com', 'myntra.com', 'ajio.com',
+            'meesho.com', 'nykaa.com', 'snapdeal.com', 'tatacliq.com', 'shopsy.in',
+            // Entertainment/Media
+            'imdb.com', 'rottentomatoes.com', 'bookmyshow.com', 'mydramalist.com',
+            'letterboxd.com',
+            // News (Indian)
+            'indiatimes.com', 'timesofindia.indiatimes.com', 'ndtv.com',
+            'hindustantimes.com', 'news18.com', 'oneindia.com', 'aajtak.in',
+            'abplive.com', 'thequint.com', 'theprint.in',
+            // Comics/Reading
+            'webtoons.com', 'webtoon.com', 'mangadex.org', 'mangakakalot.com',
+            'manganato.com', 'wattpad.com', 'archiveofourown.org',
+            // Celebrity/Entertainment
+            'tmz.com', 'eonline.com', 'people.com', 'cosmopolitan.com',
+            'vogue.com', 'gq.com',
+            // Creator sites (Indian YouTubers)
+            'carryminati.com', 'bhuvanbam.com', 'ashishchanchlani.com',
+            'round2hell.com', 'bbkivines.com', 'bbkivines.co',
+            // Pre-existing Layer 1 entries retained to avoid losing existing coverage
+            'discord.com', 'vine.co', 'funnyordie.com'
+        ]);
+        this.allowedDomains = new Set([
+            'github.com', 'stackoverflow.com', 'wikipedia.org',
+            'medium.com', 'substack.com', 'linkedin.com'
+        ]);
+        this.mixedContentDomains = new Set([
+            'youtube.com', 'youtube-nocookie.com', 'whatsapp.com', 'telegram.org',
+            'youtu.be'  // Pre-existing YouTube short-link host
+        ]);
+
         // Educational sites (auto-allowed)
         this.educationalSites = new Set([
             'khanacademy.org', 'coursera.org', 'edx.org', 'udacity.com',
@@ -38,6 +102,170 @@ class WorkSpaceMonitor {
         this.setupTabListeners();
         this.startSession(); // Auto-start session
     }
+
+    // ---- Layer 1: Deterministic Domain Detection (local, no AI, no backend) ----
+
+    /**
+     * Safe hostname matching.
+     * Returns true only when hostname equals domain or is a direct subdomain.
+     * Prevents false positives like "instagram.com.evil.com" or "notinstagram.com".
+     */
+    hostnameMatches(hostname, domain) {
+        if (!hostname || !domain) return false;
+        const h = hostname.toLowerCase();
+        const d = domain.toLowerCase();
+        return h === d || h.endsWith('.' + d);
+    }
+
+    /**
+     * Deterministic domain classifier.
+     * Returns { category, hostname }.
+     * Categories: BLOCKED_DOMAIN | ALLOWED_DOMAIN | MIXED_CONTENT_DOMAIN | UNKNOWN_DOMAIN
+     */
+    classifyDomain(url) {
+        // Safe guard for browser-internal URLs
+        if (!url) {
+            console.log('[WorkSpace][L1] classifyDomain: no URL provided');
+            return { category: 'UNKNOWN_DOMAIN', hostname: null };
+        }
+        const lowerUrl = url.toLowerCase();
+        if (lowerUrl.startsWith('chrome://') || lowerUrl.startsWith('chrome-extension://')
+            || lowerUrl.startsWith('edge://') || lowerUrl.startsWith('about:') || lowerUrl.startsWith('moz-extension://')) {
+            console.log(`[WorkSpace][L1] classifyDomain: internal URL, treating as unknown:`, url);
+            return { category: 'UNKNOWN_DOMAIN', hostname: null };
+        }
+
+        try {
+            const parsed = new URL(url);
+            const hostname = parsed.hostname.toLowerCase();
+            if (!hostname) {
+                console.log('[WorkSpace][L1] classifyDomain: empty hostname for', url);
+                return { category: 'UNKNOWN_DOMAIN', hostname: null };
+            }
+
+            for (const domain of this.blockedDomains) {
+                if (this.hostnameMatches(hostname, domain)) {
+                    console.log(`[WorkSpace][L1] ${hostname} → BLOCKED_DOMAIN`);
+                    return { category: 'BLOCKED_DOMAIN', hostname };
+                }
+            }
+            for (const domain of this.mixedContentDomains) {
+                if (this.hostnameMatches(hostname, domain)) {
+                    console.log(`[WorkSpace][L1] ${hostname} → MIXED_CONTENT_DOMAIN`);
+                    return { category: 'MIXED_CONTENT_DOMAIN', hostname };
+                }
+            }
+            for (const domain of this.allowedDomains) {
+                if (this.hostnameMatches(hostname, domain)) {
+                    console.log(`[WorkSpace][L1] ${hostname} → ALLOWED_DOMAIN`);
+                    return { category: 'ALLOWED_DOMAIN', hostname };
+                }
+            }
+
+            console.log(`[WorkSpace][L1] ${hostname} → UNKNOWN_DOMAIN`);
+            return { category: 'UNKNOWN_DOMAIN', hostname };
+        } catch (error) {
+            console.log('[WorkSpace][L1] classifyDomain: URL parse error for', url, error.message);
+            return { category: 'UNKNOWN_DOMAIN', hostname: null };
+        }
+    }
+
+    /**
+     * Layer 1 enforcement for confirmed BLOCKED_DOMAIN.
+     * Immediate tab removal + focus notification. No warning, no grace period,
+     * no blocked.html, no AI, no backend.
+     */
+    async enforceLayer1Block(tab, hostname) {
+        if (!tab || !tab.id) return;
+        if (this.processingTabs.has(tab.id)) {
+            console.log(`[WorkSpace][L1] Tab ${tab.id} already being processed, skipping`);
+            return;
+        }
+        this.processingTabs.add(tab.id);
+
+        // Track blocked site
+        if (!this.blockedSitesList.includes(hostname)) {
+            this.blockedSitesList.push(hostname);
+        }
+        this.blockedCount++;
+        this.lastBlockAt = Date.now();
+
+        console.log(`[WorkSpace][L1] ${hostname} → BLOCKED_DOMAIN enforcement for tab ${tab.id}`);
+
+        // Update action badge immediately (in-browser visible feedback)
+        this.updateActionBadge();
+
+        // Show the focus notification FIRST (before tab removal) to guarantee it fires.
+        // In MV3, the service worker can be torn down immediately after
+        // chrome.tabs.remove() resolves, which would prevent a subsequent
+        // notification (Promise or callback) from executing. Scheduling the
+        // notification while the worker is still alive makes it reliable.
+        // The tab still gets removed; the notification simply gets queued
+        // to display as soon as the user sees the tab vanish.
+        this.showFocusNotification(hostname);
+
+        // Remove ONLY the offending tab immediately (not the whole window)
+        try {
+            console.log(`[WorkSpace][L1] Removing tab ${tab.id}: ${tab.url}`);
+            await chrome.tabs.remove(tab.id);
+            console.log(`[WorkSpace][L1] Tab ${tab.id} removed`);
+        } catch (removeError) {
+            // Tab may already be gone (e.g. duplicate onUpdated/onActivated); that's fine.
+            console.log(`[WorkSpace][L1] Tab ${tab.id} removal result: ${removeError.message}`);
+        } finally {
+            this.processingTabs.delete(tab.id);
+        }
+    }
+
+    /**
+     * Focus notification shown after a Layer 1 block.
+     * Uses chrome.notifications (OS-level) so it does not depend on the removed tab.
+     */
+    showFocusNotification(hostname) {
+        try {
+            console.log('[WorkSpace][L1] Notification attempt for:', hostname);
+            // iconUrl is REQUIRED for type:'basic' in Chrome; omit → notification silently fails
+            const iconUrl = chrome.runtime.getURL('icons/icon48.png');
+            const notificationId = 'workspace-focus-' + Date.now();
+
+            chrome.notifications.create(
+                notificationId,
+                {
+                    type: 'basic',
+                    iconUrl: iconUrl,
+                    title: 'WorkSpace',
+                    message: 'Stay focused. You can have that after your session.',
+                    silent: false
+                },
+                (id) => {
+                    if (chrome.runtime.lastError) {
+                        console.log('[WorkSpace][L1] Notification failed:', chrome.runtime.lastError.message);
+                    } else {
+                        console.log('[WorkSpace][L1] Focus notification shown:', id);
+                    }
+                }
+            );
+        } catch (notificationError) {
+            console.log('[WorkSpace][L1] Notification exception:', notificationError.message);
+        }
+    }
+
+    /**
+     * In-browser badge feedback so a block is visible even if OS notifications
+     * are suppressed (browser settings, focus mode, etc.).
+     */
+    updateActionBadge() {
+        try {
+            chrome.action.setBadgeText({
+                text: String(this.blockedCount || 0)
+            });
+            chrome.action.setBadgeBackgroundColor({ color: '#ef4444' });
+        } catch (error) {
+            console.log('[WorkSpace][L1] Badge update failed:', error.message);
+        }
+    }
+
+    // ---- end Layer 1 ----
 
     setupMessageListeners() {
         chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -99,6 +327,15 @@ class WorkSpaceMonitor {
                     }
                     sendResponse({ success: true });
                     break;
+                case 'blocked_tab':
+                    // Notify popup that a tab was blocked (for live UI feedback)
+                    sendResponse({ success: true });
+                    chrome.runtime.sendMessage({
+                        type: 'tab_blocked',
+                        hostname: message.hostname,
+                        blockedCount: this.blockedCount
+                    }).catch(() => {});
+                    break;
                 default:
                     console.log('🤷 Unknown message type:', message.type);
                     sendResponse({ success: false, error: 'Unknown message type' });
@@ -129,6 +366,7 @@ class WorkSpaceMonitor {
 
     async handleTabChange(tab) {
         if (!this.sessionActive) return;
+        if (!tab || !tab.url) return;
 
         this.currentTab = tab;
         console.log('🔍 Analyzing tab:', tab.url);
@@ -139,7 +377,32 @@ class WorkSpaceMonitor {
             return;
         }
 
-        // RESTORED: Direct blocking for known distracting sites
+        // ---- Layer 1: Deterministic Domain Detection ----
+        const classification = this.classifyDomain(tab.url);
+        console.log(`[WorkSpace][L1] ${classification.hostname || tab.url} → ${classification.category} (tab ${tab.id})`);
+
+        if (classification.category === 'BLOCKED_DOMAIN') {
+            console.log(`[WorkSpace][L1] BLOCKED_DOMAIN detected: ${classification.hostname}`);
+            await this.enforceLayer1Block(tab, classification.hostname);
+            return;
+        }
+
+        if (classification.category === 'MIXED_CONTENT_DOMAIN') {
+            // Layer 1 does not block mixed content; route to existing YouTube handler
+            if (this.isYouTubeHost(classification.hostname)) {
+                await this.handleYouTube(tab);
+                return;
+            }
+            console.log(`[WorkSpace][L1] MIXED_CONTENT_DOMAIN - allowing (no Layer 1 block): ${classification.hostname}`);
+            return;
+         }
+
+        if (classification.category === 'ALLOWED_DOMAIN') {
+            console.log(`[WorkSpace][L1] ALLOWED_DOMAIN - allowing: ${classification.hostname}`);
+            return;
+        }
+
+        // ---- Existing Logic (for UNKNOWN_DOMAIN) ----
         if (this.isDistractingSite(tab.url)) {
             console.log('🚫 Direct blocking for known distracting site:', tab.url);
             await this.showBlockingWarning(tab);
@@ -147,13 +410,22 @@ class WorkSpaceMonitor {
         }
 
         // YOUTUBE SPECIAL HANDLING - Allow homepage/search, analyze videos
-        if (tab.url.includes('youtube.com')) {
+        if (this.isYouTubeHost(classification.hostname)) {
             await this.handleYouTube(tab);
             return;
         }
 
         // Camera only starts from website button - no auto-start
         console.log('⚪ Tab monitoring active - camera from website only');
+    }
+
+    /**
+     * True for YouTube-family hosts (watch pages are content-analysed, not blocked at Layer 1).
+     */
+    isYouTubeHost(hostname) {
+        if (!hostname) return false;
+        return ['youtube.com', 'youtube-nocookie.com', 'youtu.be']
+            .some(d => this.hostnameMatches(hostname, d));
     }
 
     async handleYouTube(tab) {
@@ -198,26 +470,60 @@ class WorkSpaceMonitor {
 
     isDistractingSite(url) {
         const distractingDomains = [
-            'instagram.com', 'facebook.com', 'twitter.com', 'tiktok.com',
-            'netflix.com', 'twitch.tv', 'reddit.com', 'discord.com',
-            'spotify.com', 'snapchat.com', 'pinterest.com', 'linkedin.com',
-            'youtu.be', 'vimeo.com', 'dailymotion.com',
-            'bilibili.com', 'vine.co', 'funnyordie.com', '9gag.com',
-            'memedroid.com', 'cheezburger.com', 'reddit.com/r/funny',
-            'imgur.com', 'giphy.com', 'tenor.com', 'ifunny.co',
-            'bbkivines.com', 'bbkivines.co', 'carryminati.com',
-            'bhuvanbam.com', 'ashishchanchlani.com', 'round2hell.com',
-            'mumbikernikal', 'nischaymalhan', 'triggeredinsaan'
+            // Social Media
+            'instagram.com', 'facebook.com', 'x.com', 'twitter.com', 'threads.net',
+            'snapchat.com', 'pinterest.com', 'tumblr.com', 'mastodon.social',
+            'bsky.app', 'bluesky.social', 'truthsocial.com',
+            // Short-form Video
+            'tiktok.com', 'likee.com', 'likee.video', 'kwai.com', 'sharechat.com',
+            'mojapp.in', 'chingari.io', 'roposo.com',
+            // Social/Community (distraction-heavy)
+            'reddit.com', '4chan.org', '9gag.com', 'memedroid.com', 'memecenter.com',
+            'knowyourmeme.com', 'cheezburger.com', 'thechive.com', 'boredpanda.com',
+            'failblog.org', 'imgur.com', 'giphy.com', 'tenor.com', 'ifunny.co',
+            // Streaming/Video
+            'netflix.com', 'primevideo.com', 'amazonprimevideo.com', 'hotstar.com',
+            'disneyplus.com', 'disneyplus.in', 'hulu.com', 'max.com', 'hbomax.com',
+            'peacocktv.com', 'paramountplus.com', 'sonyliv.com', 'zee5.com',
+            'jiocinema.com', 'voot.com', 'altbalaji.com', 'mxplayer.in', 'erosnow.com',
+            // Live Streaming
+            'twitch.tv', 'vimeo.com', 'dailymotion.com', 'bilibili.com', 'rumble.com',
+            'kick.com', 'odysee.com', 'metacafe.com', 'veoh.com',
+            // Audio/Music
+            'spotify.com', 'soundcloud.com', 'deezer.com', 'tidal.com', 'pandora.com',
+            'gaana.com', 'jiosaavn.com', 'wynk.in', 'hungama.com',
+            // Gaming
+            'steampowered.com', 'epicgames.com', 'roblox.com', 'minecraft.net',
+            'playstation.com', 'xbox.com', 'nintendo.com', 'ea.com', 'riotgames.com',
+            'leagueoflegends.com', 'battle.net', 'itch.io', 'gog.com', 'miniclip.com',
+            'kongregate.com', 'poki.com', 'crazygames.com',
+            // Sports
+            'espn.com', 'espncricinfo.com', 'cricbuzz.com', 'sportskeeda.com',
+            'goal.com', 'skysports.com', 'bleacherreport.com', 'nba.com', 'nfl.com',
+            // Shopping
+            'amazon.in', 'amazon.com', 'flipkart.com', 'myntra.com', 'ajio.com',
+            'meesho.com', 'nykaa.com', 'snapdeal.com', 'tatacliq.com', 'shopsy.in',
+            // Entertainment/Media
+            'imdb.com', 'rottentomatoes.com', 'bookmyshow.com', 'mydramalist.com',
+            'letterboxd.com',
+            // News (Indian)
+            'indiatimes.com', 'timesofindia.indiatimes.com', 'ndtv.com',
+            'hindustantimes.com', 'news18.com', 'oneindia.com', 'aajtak.in',
+            'abplive.com', 'thequint.com', 'theprint.in',
+            // Comics/Reading
+            'webtoons.com', 'webtoon.com', 'mangadex.org', 'mangakakalot.com',
+            'manganato.com', 'wattpad.com', 'archiveofourown.org',
+            // Celebrity/Entertainment
+            'tmz.com', 'eonline.com', 'people.com', 'cosmopolitan.com',
+            'vogue.com', 'gq.com',
+            // Creator sites (Indian YouTubers)
+            'carryminati.com', 'bhuvanbam.com', 'ashishchanchlani.com',
+            'round2hell.com', 'bbkivines.com', 'bbkivines.co'
         ];
-        
-        // YouTube is handled separately - don't block youtube.com directly
-        if (url.includes('youtube.com')) {
-            return false;
-        }
         
         try {
             const domain = new URL(url).hostname.toLowerCase();
-            return distractingDomains.some(d => domain.includes(d) || domain.includes(d.replace('.com', '')));
+            return distractingDomains.some(d => this.hostnameMatches(domain, d));
         } catch (error) {
             return false;
         }

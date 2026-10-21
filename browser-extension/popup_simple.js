@@ -4,7 +4,8 @@ class PopupController {
         this.sessionActive = false;
         this.startTime = null;
         this.blockedCount = 0;
-        
+        this.lastBlocked = null;
+
         this.init();
     }
 
@@ -12,11 +13,40 @@ class PopupController {
         this.bindEvents();
         this.updateUI();
         this.checkSessionStatus();
+        this.listenForBlocks();
     }
 
     bindEvents() {
         document.getElementById('startBtn').addEventListener('click', () => this.startSession());
         document.getElementById('stopBtn').addEventListener('click', () => this.stopSession());
+    }
+
+    /**
+     * Listen for real-time "tab blocked" messages from the background script
+     * so the popup UI updates immediately when a distraction is removed.
+     */
+    listenForBlocks() {
+        chrome.runtime.onMessage.addListener((message) => {
+            if (message && message.type === 'tab_blocked') {
+                this.blockedCount = message.blockedCount || this.blockedCount + 1;
+                this.lastBlocked = message.hostname;
+                this.updateUI();
+                this.flashStatus();
+            }
+        });
+    }
+
+    /**
+     * Brief visual flash on the status pill to make the block obvious.
+     */
+    flashStatus() {
+        const statusEl = document.getElementById('sessionStatus');
+        if (!statusEl) return;
+        const original = statusEl.className;
+        statusEl.className = 'status active flash';
+        setTimeout(() => {
+            statusEl.className = original;
+        }, 1200);
     }
 
     async checkSessionStatus() {
@@ -83,6 +113,7 @@ class PopupController {
         const statusEl = document.getElementById('sessionStatus');
         const blockedCountEl = document.getElementById('blockedCount');
         const sessionTimeEl = document.getElementById('sessionTime');
+        const currentSiteEl = document.getElementById('currentSite');
 
         if (this.sessionActive) {
             startBtn.disabled = true;
@@ -97,7 +128,11 @@ class PopupController {
         }
 
         blockedCountEl.textContent = this.blockedCount;
-        
+
+        if (this.lastBlocked) {
+            currentSiteEl.textContent = 'Blocked: ' + this.lastBlocked;
+        }
+
         if (this.startTime) {
             const duration = Date.now() - this.startTime;
             const minutes = Math.floor(duration / 60000);
