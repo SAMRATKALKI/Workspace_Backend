@@ -21,6 +21,9 @@ class WorkSpaceMonitor {
         this.layer2State = new Map();
         // Layer 2: in-memory cache for YouTube video classifications keyed by videoId
         this.youtubeClassificationCache = new Map();
+        // Layer 2: previous allowed/educational page URL per tab (keyed by tabId)
+        // Tracks the most recent valid educational/allowed page before a distraction
+        this.previousAllowedPage = new Map();
         // Layer 2 -> Layer 3 handoff queue (Layer 3 not implemented yet)
         this.layer3Queue = [];
         
@@ -370,14 +373,17 @@ class WorkSpaceMonitor {
 
             // Category Mapping & Enforcement (Section 12, 13, 14, 20)
             if (result.classification === 'EDUCATION_WORK') {
-                console.log('[WorkSpace][L2] Classifier result: Education');
-                console.log('[WorkSpace][L2] Decision: ALLOW');
+                console.log('[WorkSpace][L2] CLASSIFICATION → EDUCATION_WORK');
+                console.log('[WorkSpace][L2] ACTION → ALLOW');
+                // Track this educational YouTube video as a valid previous allowed page
+                this.previousAllowedPage.set(tabId, activeTab.url);
+                console.log(`[WorkSpace][L2] PREVIOUS_ALLOWED_PAGE updated for tab ${tabId}: ${activeTab.url}`);
             } else if (result.classification === 'DISTRACTION') {
-                console.log(`[WorkSpace][L2] Classifier result: ${result.raw_result || 'Non-Education'}`);
-                console.log('[WorkSpace][L2] Decision: DISTRACTION');
-                console.log('[WorkSpace][L2] Removing tab');
+                console.log('[WorkSpace][L2] CLASSIFICATION → DISTRACTION');
+                console.log(`[WorkSpace][L2] PREVIOUS_ALLOWED_PAGE → ${this.previousAllowedPage.get(tabId) || 'none'}`);
+                console.log(`[WorkSpace][L2] REDIRECTING → ${activeTab.url}`);
                 await this.enforceLayer2Block(activeTab);
-                console.log('[WorkSpace][L2] Notification shown');
+                console.log('[WorkSpace][L2] ENFORCEMENT_COMPLETE');
             } else {
                 // Fail-open policy on technical/API error (Section 19)
                 console.log(`[WorkSpace][L2] Classifier returned ${result.classification} (${result.error || 'unknown error'})`);
@@ -430,9 +436,9 @@ class WorkSpaceMonitor {
 
     /**
      * Layer 2 enforcement for DISTRACTION YouTube video.
-     * Immediate tab removal + focus notification.
-     * Reuses existing Layer 1 notification mechanism.
-     * No blocked.html, no redirect, no grace period.
+     * Redirects the current tab to the most recent valid educational/allowed page.
+     * Shows a WorkSpace distraction notification.
+     * Does NOT remove the tab.
      */
     async enforceLayer2Block(tab) {
         if (!tab || !tab.id) return;
@@ -450,16 +456,71 @@ class WorkSpaceMonitor {
 
         this.updateActionBadge();
 
-        // OS focus notification shown before tab removal to ensure reliable display
-        this.showFocusNotification('YouTube');
+        // Get the previous allowed page for this tab
+        const previousAllowedUrl = this.previousAllowedPage.get(tab.id);
+        
+        let redirectTarget;
+        if (previousAllowedUrl) {
+            redirectTarget = previousAllowedUrl;
+            console.log(`[WorkSpace][L2] REDIRECT_TARGET → ${redirectTarget}`);
+        } else {
+            // No previous allowed page - use fallback
+            redirectTarget = 'chrome://newtab/';
+            console.log(`[WorkSpace][L2] NO_PREVIOUS_ALLOWED_PAGE`);
+            console.log(`[WorkSpace][L2] FALLBACK → ${redirectTarget}`);
+        }
 
+        // Show Layer 2 distraction notification (custom message)
+        this.showLayer2DistractionNotification();
+
+        // Redirect the current tab to the previous allowed page (or fallback)
         try {
-            await chrome.tabs.remove(tab.id);
-            console.log(`[WorkSpace][L2] Tab ${tab.id} removed`);
-        } catch (removeError) {
-            console.log(`[WorkSpace][L2] Tab ${tab.id} removal result: ${removeError.message}`);
+            console.log(`[WorkSpace][L2] Redirecting tab ${tab.id} from ${tab.url} to ${redirectTarget}`);
+            await chrome.tabs.update(tab.id, { url: redirectTarget });
+            console.log(`[WorkSpace][L2] Tab ${tab.id} redirected successfully`);
+        } catch (redirectError) {
+            console.log(`[WorkSpace][L2] Tab ${tab.id} redirect failed: ${redirectError.message}`);
+            // If redirect fails, fall back to removing the tab as last resort
+            try {
+                await chrome.tabs.remove(tab.id);
+                console.log(`[WorkSpace][L2] Tab ${tab.id} removed as fallback`);
+            } catch (removeError) {
+                console.log(`[WorkSpace][L2] Tab ${tab.id} removal also failed: ${removeError.message}`);
+            }
         } finally {
             this.processingTabs.delete(tab.id);
+        }
+    }
+
+    /**
+     * Layer 2 YouTube distraction notification.
+     * Custom message focused on WorkSpace purpose.
+     */
+    showLayer2DistractionNotification() {
+        try {
+            console.log('[WorkSpace][L2] Showing distraction notification');
+            const iconUrl = chrome.runtime.getURL('icons/icon48.png');
+            const notificationId = 'workspace-l2-distraction-' + Date.now();
+
+            chrome.notifications.create(
+                notificationId,
+                {
+                    type: 'basic',
+                    iconUrl: iconUrl,
+                    title: 'Don\'t get distracted',
+                    message: 'Study from YouTube, not get distracted by it.',
+                    silent: false
+                },
+                (id) => {
+                    if (chrome.runtime.lastError) {
+                        console.log('[WorkSpace][L2] Notification failed:', chrome.runtime.lastError.message);
+                    } else {
+                        console.log('[WorkSpace][L2] Distraction notification shown:', id);
+                    }
+                }
+            );
+        } catch (notificationError) {
+            console.log('[WorkSpace][L2] Notification exception:', notificationError.message);
         }
     }
 
@@ -594,6 +655,9 @@ class WorkSpaceMonitor {
 
         if (classification.category === 'ALLOWED_DOMAIN') {
             console.log(`[WorkSpace][L1] ALLOWED_DOMAIN - allowing: ${classification.hostname}`);
+            // Track this as a valid previous allowed page for this tab
+            this.previousAllowedPage.set(tab.id, tab.url);
+            console.log(`[WorkSpace][L1] PREVIOUS_ALLOWED_PAGE updated for tab ${tab.id}: ${tab.url}`);
             return;
         }
 
@@ -606,6 +670,9 @@ class WorkSpaceMonitor {
         // Everything else (MIXED_CONTENT_DOMAIN or UNKNOWN_DOMAIN not handled by YouTube)
         // Layer 2 is ONLY for YouTube! Non-YouTube content goes to future Layer 3 (Screen Analysis).
         console.log(`[WorkSpace][L1] ${classification.category} (${classification.hostname}) - non-YouTube, awaiting Layer 3 (allowing for now)`);
+        // Track non-YouTube allowed pages as previous allowed pages
+        this.previousAllowedPage.set(tab.id, tab.url);
+        console.log(`[WorkSpace][L1] PREVIOUS_ALLOWED_PAGE updated for tab ${tab.id}: ${tab.url}`);
         return;
 
         // Camera only starts from website button - no auto-start
