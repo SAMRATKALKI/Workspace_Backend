@@ -6,6 +6,18 @@ Fixed import issues for immediate testing.
 import logging
 import sys
 import os
+
+# ── Unicode fix (Windows) ────────────────────────────────────────────────────
+# model.py contains raw Hindi text literals (stopwords). On Windows, Python
+# defaults to cp1252 for file I/O and C-extension stdio. We must force UTF-8
+# at every level BEFORE any imports that might trigger encoding.
+os.environ["PYTHONUTF8"] = "1"          # Python UTF-8 mode (affects C extensions)
+os.environ["PYTHONIOENCODING"] = "utf-8:replace"  # fallback for subprocesses
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+# ─────────────────────────────────────────────────────────────────────────────
 from pathlib import Path
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Response, HTTPException
@@ -519,7 +531,260 @@ async def analyze_posture(request: dict):
         logger.error(f"Posture analysis error: {e}")
         raise HTTPException(status_code=500, detail="Posture analysis failed")
 
+
+# ---------------------------------------------------------------------------
+# Layer 2: YouTube Video Classifier endpoint
+# ---------------------------------------------------------------------------
+# This endpoint is the WorkSpace Layer 2 integration point.
+# It wraps the Youtube-Video-Filter classifier (model.py:dataGatherer).
+#
+# Accepted input:
+#   POST /analyze/youtube
+#   { "video_id": "dMG_ROukJ0w" }
+#
+# Response:
+#   { "classification": "EDUCATION_WORK"|"DISTRACTION"|"ERROR",
+#     "video_id": "dMG_ROukJ0w",
+#     "raw_result": "<YVF string>",    # original YVF output string
+#     "error": null | "<message>" }
+#
+# Classification mapping (verified from YVF model.py L354-359):
+#   YVF result contains "Educational content"  →  EDUCATION_WORK
+#   YVF result contains "does not seem to be"  →  DISTRACTION
+#   Any exception / classifier unavailable     →  ERROR  (fail-open: allow)
+#
+# The YVF model is loaded once and reused.
+# Results are cached per video_id for the process lifetime.
+# ---------------------------------------------------------------------------
+
+# Simple in-process cache: { video_id -> classification_response }
+_youtube_cache: dict = {}
+
+def _get_yvf_classifier():
+    """
+    Lazy-import the YVF dataGatherer function.
+    Returns the function or raises ImportError if the YVF module is missing.
+
+    The YVF repo lives at: ../Youtube-Video-Filter/model.py
+    relative to the ai-backend directory.
+    """
+    import importlib.util, sys
+
+    yvf_model_path = Path(__file__).parent.parent / "Youtube-Video-Filter" / "model.py"
+    if not yvf_model_path.exists():
+        raise FileNotFoundError(
+            f"[WorkSpace][L2] YVF model.py not found at {yvf_model_path}. "
+            "Ensure the Youtube-Video-Filter directory is present."
+        )
+
+    # Change working directory temporarily so that relative paths used by
+    # YVF (e.g. 'column_transformer.joblib', 'nltk_data/') resolve correctly.
+    # We restore it after import.
+    original_cwd = os.getcwd()
+    yvf_dir = str(yvf_model_path.parent)
+    os.chdir(yvf_dir)
+    try:
+        spec = importlib.util.spec_from_file_location("yvf_model", yvf_model_path)
+        yvf_module = importlib.util.module_from_spec(spec)
+        sys.modules["yvf_model"] = yvf_module
+
+        # model.py contains Hindi Unicode text literals. Read and compile it
+        # explicitly as UTF-8 so Windows doesn't try to parse it as cp1252.
+        source = yvf_model_path.read_text(encoding="utf-8")
+        code = compile(source, str(yvf_model_path), "exec")
+        exec(code, yvf_module.__dict__)  # noqa: S102
+    finally:
+        os.chdir(original_cwd)
+
+    return yvf_module.dataGatherer, yvf_dir
+
+
+# Module-level cache for the loaded classifier function and its working dir.
+_yvf_classifier_fn = None
+_yvf_working_dir: str = None
+
+
+def _run_yvf_classification(video_id: str) -> dict:
+    """
+    Run YVF classification for a single video ID.
+    Changes CWD to the YVF directory for the duration of the call so that
+    joblib/keras relative paths resolve, then restores it.
+
+    Returns a dict:
+      { "classification": "EDUCATION_WORK"|"DISTRACTION",
+        "raw_result": "<YVF string>",
+        "error": None }
+    on success, or:
+      { "classification": "ERROR", "raw_result": None, "error": "<msg>" }
+    on failure.
+    """
+    global _yvf_classifier_fn, _yvf_working_dir
+
+    # Load classifier once
+    if _yvf_classifier_fn is None:
+        try:
+            _yvf_classifier_fn, _yvf_working_dir = _get_yvf_classifier()
+            logger.info("[WorkSpace][L2] YVF classifier loaded successfully")
+        except Exception as load_err:
+            logger.error(f"[WorkSpace][L2] Failed to load YVF classifier: {load_err}")
+            return {
+                "classification": "ERROR",
+                "raw_result": None,
+                "error": f"Classifier load failed: {load_err}"
+            }
+
+    original_cwd = os.getcwd()
+    # Redirect stdout to StringIO so that YVF's print() calls with non-ASCII
+    # video titles (Hindi, emojis) don't raise cp1252 UnicodeEncodeError.
+    _buf = __import__("io").StringIO()
+    _old_stdout, sys.stdout = sys.stdout, _buf
+    try:
+        os.chdir(_yvf_working_dir)
+        raw_result = _yvf_classifier_fn(video_id)
+    finally:
+        sys.stdout = _old_stdout
+        os.chdir(original_cwd)
+    _yvf_print_output = _buf.getvalue().strip()
+    if _yvf_print_output:
+        logger.debug(f"[WorkSpace][L2] YVF stdout: {_yvf_print_output}")
+
+    if raw_result is None:
+        # YVF returns None when YouTube API fails or transcript unavailable
+        logger.warning(f"[WorkSpace][L2] YVF returned None for video_id={video_id}")
+        return {
+            "classification": "ERROR",
+            "raw_result": None,
+            "error": "YVF returned None (YouTube API error or transcript unavailable)"
+        }
+
+    # Map YVF string output to WorkSpace classification
+    # Verified from model.py L355-359:
+    #   Educational: "The video {id} is an Educational content"
+    #   Not educational: "Video {id} does not seem to be an educational content."
+    raw_lower = str(raw_result).lower()
+    if "educational content" in raw_lower and "does not seem" not in raw_lower:
+        classification = "EDUCATION_WORK"
+    else:
+        classification = "DISTRACTION"
+
+    return {
+        "classification": classification,
+        "raw_result": str(raw_result),
+        "error": None
+    }
+
+
+from pydantic import BaseModel as _BaseModel
+
+class _YoutubeClassifyRequest(_BaseModel):
+    video_id: str
+
+
+@app.post("/analyze/youtube")
+async def analyze_youtube(request: _YoutubeClassifyRequest):
+    """
+    WorkSpace Layer 2: YouTube video classification.
+
+    Accepts a YouTube video ID (NOT the full URL) and returns whether the
+    video is educational or a distraction, using the Youtube-Video-Filter
+    ANN classifier.
+
+    Request:
+        { "video_id": "dMG_ROukJ0w" }
+
+    Response (success):
+        {
+            "success": true,
+            "classification": "EDUCATION_WORK" | "DISTRACTION",
+            "video_id": "dMG_ROukJ0w",
+            "raw_result": "<YVF output string>",
+            "error": null
+        }
+
+    Response (classifier error — fail-open):
+        {
+            "success": false,
+            "classification": "ERROR",
+            "video_id": "...",
+            "raw_result": null,
+            "error": "<description>"
+        }
+
+    Failure policy:
+        When the classifier is unavailable or returns an error, the response
+        carries classification="ERROR". The Chrome extension treats ERROR as
+        ALLOW (fail-open), consistent with the Layer 3 not-yet-implemented
+        allow-through behaviour.
+    """
+    video_id = (request.video_id or "").strip()
+    if not video_id:
+        raise HTTPException(status_code=400, detail="video_id is required and must not be empty")
+
+    import re
+    if not re.match(r'^[a-zA-Z0-9_-]{11}$', video_id):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid video_id format '{video_id}'. Expected an 11-character YouTube video ID (not a URL)."
+        )
+
+    logger.info(f"[WorkSpace][L2] YouTube video classification request: video_id={video_id}")
+
+    # Return cached result if available
+    if video_id in _youtube_cache:
+        cached = _youtube_cache[video_id]
+        logger.info(f"[WorkSpace][L2] Cache hit for video_id={video_id}: {cached['classification']}")
+        return {
+            "success": cached["classification"] != "ERROR",
+            **cached,
+            "cached": True
+        }
+
+    # Run classification (blocking — runs in same thread; acceptable for current scale)
+    try:
+        result = _run_yvf_classification(video_id)
+    except Exception as exc:
+        logger.error(f"[WorkSpace][L2] Unexpected error classifying video_id={video_id}: {exc}")
+        result = {
+            "classification": "ERROR",
+            "raw_result": None,
+            "error": f"Unexpected classifier error: {exc}"
+        }
+
+    response_body = {
+        "classification": result["classification"],
+        "video_id": video_id,
+        "raw_result": result.get("raw_result"),
+        "error": result.get("error"),
+        "cached": False
+    }
+
+    # Cache successful (non-error) results only, so errors can be retried
+    if result["classification"] != "ERROR":
+        _youtube_cache[video_id] = {
+            "classification": result["classification"],
+            "video_id": video_id,
+            "raw_result": result.get("raw_result"),
+            "error": None
+        }
+
+    logger.info(
+        f"[WorkSpace][L2] Classification complete: video_id={video_id} "
+        f"→ {result['classification']}"
+    )
+
+    from datetime import datetime
+    return {
+        "success": result["classification"] != "ERROR",
+        **response_body,
+        "timestamp": datetime.utcnow().isoformat() + "Z"
+    }
+
+# ---------------------------------------------------------------------------
+# End Layer 2 YouTube endpoint
+# ---------------------------------------------------------------------------
+
 if __name__ == "__main__":
+
     logger.info(f"🚀 Starting WorkSpace AI Backend on port {config.python_port}")
     logger.info("🔌 AI detection endpoints enabled")
     logger.info("📊 Mock implementations (replace with real AI models)")

@@ -1,3 +1,9 @@
+try {
+    importScripts('youtube_utils.js');
+} catch (e) {
+    console.warn('[WorkSpace] importScripts(youtube_utils.js) failed or not in worker context:', e);
+}
+
 class WorkSpaceMonitor {
     constructor() {
         this.sessionActive = false;
@@ -8,6 +14,15 @@ class WorkSpaceMonitor {
         this.blockingTimers = new Map(); // Track countdown timers
         this.monitoringTimers = new Map(); // Track monitoring timers
         this.processingTabs = new Set(); // Layer 1: prevent duplicate enforcement
+
+        // Layer 2: per-tab YouTube analysis state, keyed by tabId.
+        // Prevents duplicate analysis and stale results when a tab navigates (YouTube SPA).
+        // Value: { videoId, url, analyzing, timestamp }
+        this.layer2State = new Map();
+        // Layer 2: in-memory cache for YouTube video classifications keyed by videoId
+        this.youtubeClassificationCache = new Map();
+        // Layer 2 -> Layer 3 handoff queue (Layer 3 not implemented yet)
+        this.layer3Queue = [];
         
         // Camera monitoring
         this.cameraMonitoring = false;
@@ -267,6 +282,189 @@ class WorkSpaceMonitor {
 
     // ---- end Layer 1 ----
 
+    // ---- Layer 2: YouTube Video Classifier (Youtube-Video-Filter integration) ----
+
+    /**
+     * WorkSpace Layer 2: Dedicated YouTube Video Classifier
+     * 
+     * Architecture:
+     *   YouTube URL
+     *       ↓
+     *   extractYouTubeVideoId (youtube_utils.js)
+     *       ↓
+     *   [No Video ID] → NOTHING (allow homepage, search, subscriptions, channel)
+     *   [Has Video ID] → POST /analyze/youtube { video_id }
+     *       ↓
+     *   Youtube-Video-Filter (ANN classifier)
+     *       ↓
+     *   Education → ALLOW
+     *   Everything else → DISTRACTION (remove tab + OS focus notification)
+     */
+    async handleLayer2YouTube(tab) {
+        if (!tab || !tab.id || !tab.url) return;
+        const tabId = tab.id;
+        const url = tab.url;
+
+        // 1. Extract video ID (Section 5, 6, 7)
+        const videoId = typeof extractYouTubeVideoId === 'function'
+            ? extractYouTubeVideoId(url)
+            : null;
+
+        if (!videoId) {
+            console.log('[WorkSpace][L2] YouTube page detected');
+            console.log('[WorkSpace][L2] No video ID');
+            console.log('[WorkSpace][L2] No Layer 2 classification');
+            return;
+        }
+
+        console.log('[WorkSpace][L2] YouTube video detected');
+        console.log(`[WorkSpace][L2] Video ID extracted: ${videoId}`);
+
+        // Prevent duplicate concurrent classification for same tab & video ID
+        const existingState = this.layer2State.get(tabId);
+        if (existingState && existingState.videoId === videoId && existingState.analyzing) {
+            console.log(`[WorkSpace][L2] Video ${videoId} already being classified for tab ${tabId}, skipping duplicate`);
+            return;
+        }
+
+        // Record analysis state for race condition handling (Section 22)
+        this.layer2State.set(tabId, { videoId, url, analyzing: true, timestamp: Date.now() });
+
+        try {
+            // Check cache first (Section 23)
+            let result;
+            if (this.youtubeClassificationCache.has(videoId)) {
+                result = this.youtubeClassificationCache.get(videoId);
+                console.log(`[WorkSpace][L2] Cache hit for video ${videoId}: ${result.classification}`);
+            } else {
+                console.log('[WorkSpace][L2] Sending video ID to classifier');
+                result = await this.classifyYouTubeWithBackend(videoId);
+                if (result && result.classification !== 'ERROR') {
+                    this.youtubeClassificationCache.set(videoId, result);
+                }
+            }
+
+            // CRITICAL SPA NAVIGATION / RACE CONDITION CHECK:
+            // Ensure the tab still exists and is still on the same video ID.
+            let activeTab;
+            try {
+                activeTab = await chrome.tabs.get(tabId);
+            } catch (err) {
+                console.log(`[WorkSpace][L2] Tab ${tabId} no longer exists, discarding result`);
+                return;
+            }
+
+            if (!activeTab || !activeTab.url) {
+                console.log(`[WorkSpace][L2] Tab ${tabId} has no URL, discarding result`);
+                return;
+            }
+
+            const currentVideoId = typeof extractYouTubeVideoId === 'function'
+                ? extractYouTubeVideoId(activeTab.url)
+                : null;
+
+            if (currentVideoId !== videoId) {
+                console.log(`[WorkSpace][L2] Tab ${tabId} navigated to different video (${currentVideoId || 'non-video'}) while classifying ${videoId}, discarding stale result`);
+                return;
+            }
+
+            // Category Mapping & Enforcement (Section 12, 13, 14, 20)
+            if (result.classification === 'EDUCATION_WORK') {
+                console.log('[WorkSpace][L2] Classifier result: Education');
+                console.log('[WorkSpace][L2] Decision: ALLOW');
+            } else if (result.classification === 'DISTRACTION') {
+                console.log(`[WorkSpace][L2] Classifier result: ${result.raw_result || 'Non-Education'}`);
+                console.log('[WorkSpace][L2] Decision: DISTRACTION');
+                console.log('[WorkSpace][L2] Removing tab');
+                await this.enforceLayer2Block(activeTab);
+                console.log('[WorkSpace][L2] Notification shown');
+            } else {
+                // Fail-open policy on technical/API error (Section 19)
+                console.log(`[WorkSpace][L2] Classifier returned ${result.classification} (${result.error || 'unknown error'})`);
+                console.log('[WorkSpace][L2] Decision: ALLOW (fail-open error policy)');
+            }
+        } catch (error) {
+            console.log('[WorkSpace][L2] Unexpected error during YouTube classification:', error.message);
+        } finally {
+            const finalState = this.layer2State.get(tabId);
+            if (finalState && finalState.videoId === videoId) {
+                this.layer2State.set(tabId, { videoId, url, analyzing: false });
+            }
+        }
+    }
+
+    /**
+     * Send video ID to WorkSpace AI Backend Layer 2 endpoint.
+     */
+    async classifyYouTubeWithBackend(videoId) {
+        try {
+            const response = await fetch('http://localhost:8000/analyze/youtube', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({ video_id: videoId })
+            });
+
+            if (!response.ok) {
+                throw new Error(`Backend HTTP error: ${response.status}`);
+            }
+
+            const data = await response.json();
+            return {
+                classification: data.classification || 'ERROR',
+                videoId: data.video_id || videoId,
+                raw_result: data.raw_result || null,
+                error: data.error || null
+            };
+        } catch (err) {
+            console.log('[WorkSpace][L2] Backend classification call failed:', err.message);
+            return {
+                classification: 'ERROR',
+                videoId: videoId,
+                raw_result: null,
+                error: err.message
+            };
+        }
+    }
+
+    /**
+     * Layer 2 enforcement for DISTRACTION YouTube video.
+     * Immediate tab removal + focus notification.
+     * Reuses existing Layer 1 notification mechanism.
+     * No blocked.html, no redirect, no grace period.
+     */
+    async enforceLayer2Block(tab) {
+        if (!tab || !tab.id) return;
+        if (this.processingTabs.has(tab.id)) {
+            console.log(`[WorkSpace][L2] Tab ${tab.id} already being processed, skipping`);
+            return;
+        }
+        this.processingTabs.add(tab.id);
+
+        if (!this.blockedSitesList.includes('youtube.com')) {
+            this.blockedSitesList.push('youtube.com');
+        }
+        this.blockedCount++;
+        this.lastBlockAt = Date.now();
+
+        this.updateActionBadge();
+
+        // OS focus notification shown before tab removal to ensure reliable display
+        this.showFocusNotification('YouTube');
+
+        try {
+            await chrome.tabs.remove(tab.id);
+            console.log(`[WorkSpace][L2] Tab ${tab.id} removed`);
+        } catch (removeError) {
+            console.log(`[WorkSpace][L2] Tab ${tab.id} removal result: ${removeError.message}`);
+        } finally {
+            this.processingTabs.delete(tab.id);
+        }
+    }
+
+    // ---- end Layer 2 ----
+
     setupMessageListeners() {
         chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             console.log('📨 Message received:', message);
@@ -344,10 +542,17 @@ class WorkSpaceMonitor {
     }
 
     setupTabListeners() {
-        // Listen for tab updates
+        // Listen for tab updates.
+        // Fire on full page load (status complete) AND on SPA URL changes.
+        // YouTube SPA navigation updates changeInfo.url without re-triggering
+        // status 'complete', so observing URL changes is required so that
+        // Video A -> Video B (same tab) is re-analyzed.
         chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-            if (changeInfo.status === 'complete' && tab.url) {
-                console.log('🔄 Tab updated:', tab.url);
+            if (!tab || !tab.url) return;
+            const urlChanged = !!changeInfo.url;
+            const fullyLoaded = changeInfo.status === 'complete';
+            if (urlChanged || fullyLoaded) {
+                console.log('🔄 Tab updated:', tab.url, urlChanged ? '(spa-nav)' : '(complete)');
                 this.handleTabChange(tab);
             }
         });
@@ -387,33 +592,21 @@ class WorkSpaceMonitor {
             return;
         }
 
-        if (classification.category === 'MIXED_CONTENT_DOMAIN') {
-            // Layer 1 does not block mixed content; route to existing YouTube handler
-            if (this.isYouTubeHost(classification.hostname)) {
-                await this.handleYouTube(tab);
-                return;
-            }
-            console.log(`[WorkSpace][L1] MIXED_CONTENT_DOMAIN - allowing (no Layer 1 block): ${classification.hostname}`);
-            return;
-         }
-
         if (classification.category === 'ALLOWED_DOMAIN') {
             console.log(`[WorkSpace][L1] ALLOWED_DOMAIN - allowing: ${classification.hostname}`);
             return;
         }
 
-        // ---- Existing Logic (for UNKNOWN_DOMAIN) ----
-        if (this.isDistractingSite(tab.url)) {
-            console.log('🚫 Direct blocking for known distracting site:', tab.url);
-            await this.showBlockingWarning(tab);
+        // ---- YouTube is a special Layer 2 path ----
+        if (this.isYouTubeHost(classification.hostname)) {
+            await this.handleLayer2YouTube(tab);
             return;
         }
 
-        // YOUTUBE SPECIAL HANDLING - Allow homepage/search, analyze videos
-        if (this.isYouTubeHost(classification.hostname)) {
-            await this.handleYouTube(tab);
-            return;
-        }
+        // Everything else (MIXED_CONTENT_DOMAIN or UNKNOWN_DOMAIN not handled by YouTube)
+        // Layer 2 is ONLY for YouTube! Non-YouTube content goes to future Layer 3 (Screen Analysis).
+        console.log(`[WorkSpace][L1] ${classification.category} (${classification.hostname}) - non-YouTube, awaiting Layer 3 (allowing for now)`);
+        return;
 
         // Camera only starts from website button - no auto-start
         console.log('⚪ Tab monitoring active - camera from website only');
@@ -426,36 +619,6 @@ class WorkSpaceMonitor {
         if (!hostname) return false;
         return ['youtube.com', 'youtube-nocookie.com', 'youtu.be']
             .some(d => this.hostnameMatches(hostname, d));
-    }
-
-    async handleYouTube(tab) {
-        try {
-            // Check if it's a YouTube video page
-            if (tab.url.includes('/watch?v=')) {
-                console.log('🎬 YouTube video detected - analyzing content...');
-                
-                // Get tab content for analysis
-                const tabContent = await this.getTabContent(tab);
-                
-                // Use local analysis instead of backend (backend might not be working)
-                const analysis = this.localYouTubeAnalysis(tab, tabContent);
-
-                if (analysis.is_distracting) {
-                    console.log('🚫 YouTube video is distracting:', tab.url);
-                    await this.showBlockingWarning(tab);
-                } else if (analysis.is_educational) {
-                    console.log('✅ YouTube video is educational:', tab.url);
-                    this.notifyEducational(tab);
-                } else {
-                    console.log('⚪ YouTube video is neutral:', tab.url);
-                }
-            } else {
-                // YouTube homepage, search, or other pages - allow
-                console.log('✅ YouTube homepage/search allowed:', tab.url);
-            }
-        } catch (error) {
-            console.log('❌ Error analyzing YouTube:', error);
-        }
     }
 
     isRegularWebsite(url) {
@@ -582,152 +745,18 @@ class WorkSpaceMonitor {
             };
 
         } catch (error) {
-            console.log('❌ Backend analysis failed, falling back to local:', error.message);
-            // Fallback to local analysis
-            return this.localYouTubeAnalysis(tab, content);
+            console.log('❌ Backend analysis failed:', error.message);
+            return {
+                content_type: 'neutral',
+                distraction_score: 50,
+                is_distraction: false,
+                recommended_action: 'none',
+                is_educational: false,
+                is_distracting: false
+            };
         }
     }
 
-    localYouTubeAnalysis(tab, content) {
-        const url = tab.url.toLowerCase();
-        const title = content.title.toLowerCase();
-        const text = content.text.toLowerCase();
-
-        console.log('📊 Analyzing YouTube video:', { title: title.substring(0, 100) });
-
-        // Educational keywords (EXPANDED)
-        const educationalKeywords = [
-            'tutorial', 'learn', 'course', 'lecture', 'education', 'study',
-            'math', 'mathematics', 'algebra', 'geometry', 'calculus', 'statistics',
-            'science', 'physics', 'chemistry', 'biology', 'programming',
-            'coding', 'computer science', 'algorithm', 'data structure',
-            'khan academy', 'coursera', 'edx', 'mit', 'stanford',
-            '3blue1brown', 'crash course', 'ted ed', 'national geographic',
-            'documentary', 'explain', 'how to', 'guide', 'lesson',
-            'indian education', 'jee', 'neet', 'iit', 'unacademy',
-            'byju\'s', 'physics wallah', 'khan academy', 'vedantu',
-            'chemistry wallah', 'biology wallah', 'math wallah',
-            'jee main', 'jee advanced', 'neet pg', 'upsc',
-            'gate', 'cat', 'sat', 'gre', 'ielts', 'toefl',
-            'engineering', 'medical', 'commerce', 'arts',
-            'university', 'college', 'school', 'academy',
-            'online course', 'free course', 'certification',
-            'skill development', 'professional', 'training',
-            'workshop', 'seminar', 'conference', 'webinar',
-            'mit opencourseware', 'mit course', 'mit lecture', 'mit class',
-            'stanford university', 'stanford lecture', 'stanford course',
-            'mit opencourseware', 'mit free courses', 'mit online courses',
-            'stanford online', 'stanford free courses', 'stanford classes',
-            'mit lectures', 'mit classes', 'mit free education'
-        ];
-
-        // Distracting keywords (EXPANDED but more specific)
-        const distractingKeywords = [
-            'music video', 'song video', 'dance video', 'funny video', 'meme compilation', 'prank video', 'comedy video',
-            'gaming video', 'gameplay video', 'stream video', 'vlog video', 'challenge video', 'trend video',
-            'celebrity gossip', 'news update', 'politics news', 'sports highlights', 'entertainment video',
-            'movie trailer', 'movie review', 'unboxing video', 'fashion haul', 'makeup tutorial',
-            'lifestyle vlog', 'food recipe', 'travel vlog', 'vacation video',
-            'bb ki vines', 'carryminati', 'bhuvan bam', 'ashish chanchlani',
-            'roast video', 'parody video', 'bollywood movie', 'hollywood movie', 'netflix series', 'amazon prime',
-            'tiktok video', 'instagram reel', 'facebook post', 'twitter tweet', 'reddit post', 'discord chat',
-            'stand up comedy', 'jokes video', 'funny moments', 'epic fails', 'try not to laugh',
-            'viral trends', 'challenge videos', 'life hacks', 'product review', 'tech review',
-            'makeup tutorial', 'fashion haul', 'cooking video', 'travel vlog', 'daily vlog',
-            'reaction video', 'commentary video', 'rant video', 'drama video', 'controversy video',
-            'reality show', 'talk show', 'interview video', 'podcast video', 'live stream',
-            'concert video', 'festival video', 'event coverage', 'celebrity gossip', 'sports highlight',
-            'game highlights', 'funny animals', 'cute videos', 'viral video', 'trending video',
-            'entertainment clip', 'funny clip', 'comedy sketch', 'prank video'
-        ];
-
-        // Count keyword matches
-        let educationalScore = 0;
-        let distractionScore = 0;
-
-        educationalKeywords.forEach(keyword => {
-            if (title.includes(keyword) || text.includes(keyword)) {
-                educationalScore++;
-                console.log('📚 Found educational keyword:', keyword);
-                
-                // Give extra weight to high-quality educational channels
-                if (keyword === '3blue1brown' || keyword === 'khan academy' || 
-                    keyword === 'mit' || keyword === 'stanford' || 
-                    keyword === 'crash course' || keyword === 'ted ed' ||
-                    keyword === 'mit opencourseware' || keyword === 'mit course' ||
-                    keyword === 'mit lecture' || keyword === 'mit class' ||
-                    keyword === 'stanford university' || keyword === 'stanford lecture' ||
-                    keyword === 'stanford course' || keyword === 'stanford online') {
-                    educationalScore += 3; // Extra point for top-tier educational
-                    console.log('🎓 Top-tier educational content detected:', keyword, '+2 extra points');
-                }
-            }
-        });
-
-        distractingKeywords.forEach(keyword => {
-            if (title.includes(keyword) || text.includes(keyword)) {
-                distractionScore++;
-                console.log('🚫 Found distracting keyword:', keyword);
-            }
-        });
-
-        // Determine content type with enhanced logic
-        let contentType = 'neutral';
-        let isEducational = false;
-        let isDistracting = false;
-
-        console.log('📊 Score analysis:', { educationalScore, distractionScore });
-
-        // Enhanced scoring for better accuracy - MORE LENIENT
-        if (distractionScore >= 3) {
-            // Only block if there are 3+ distracting keywords
-            contentType = 'youtube_distracting';
-            isDistracting = true;
-        } else if (distractionScore >= 2 && educationalScore === 0) {
-            // Block if 2+ distracting keywords AND no educational keywords
-            contentType = 'youtube_distracting';
-            isDistracting = true;
-        } else if (educationalScore >= 3) {
-            // Allow if 3+ educational keywords
-            contentType = 'youtube_educational';
-            isEducational = true;
-        } else if (educationalScore >= 2 && distractionScore <= 1) {
-            // Allow if 2+ educational keywords and at most 1 distracting keyword
-            contentType = 'youtube_educational';
-            isEducational = true;
-        } else if (educationalScore >= 1 && distractionScore === 0) {
-            // Allow if single educational keyword with no distracting keywords
-            contentType = 'youtube_educational';
-            isEducational = true;
-        } else if (distractionScore > educationalScore && educationalScore === 0) {
-            // Block if more distracting than educational and no educational keywords
-            contentType = 'youtube_distracting';
-            isDistracting = true;
-        } else if (educationalScore > 0) {
-            // Allow if any educational keywords
-            contentType = 'youtube_educational';
-            isEducational = true;
-        } else {
-            // Neutral if no keywords or equal scores
-            contentType = 'neutral';
-        }
-
-        console.log('📊 Local analysis result:', {
-            contentType: contentType,
-            is_educational: isEducational,
-            is_distracting: isDistracting,
-            educational_score: educationalScore,
-            distraction_score: distractionScore
-        });
-
-        return {
-            is_educational: isEducational,
-            is_distracting: isDistracting,
-            content_type: contentType,
-            educational_score: educationalScore,
-            distraction_score: distractionScore
-        };
-    }
 
     async showBlockingWarning(tab) {
         try {
