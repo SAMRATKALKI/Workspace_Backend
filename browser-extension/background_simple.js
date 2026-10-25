@@ -628,6 +628,23 @@ class WorkSpaceMonitor {
                 console.log('❌ Failed to get activated tab:', error);
             }
         });
+
+        // Listen for new tab creation
+        chrome.tabs.onCreated.addListener(async (tab) => {
+            console.log('🔄 New tab created:', tab.url);
+            if (tab.url && this.sessionActive) {
+                this.handleTabChange(tab);
+            }
+        });
+
+        // Listen for tab closure — clean up per-tab Layer 2 state to prevent
+        // stale entries from accumulating and to keep memory bounded.
+        chrome.tabs.onRemoved.addListener((tabId, removeInfo) => {
+            this.layer2State.delete(tabId);
+            this.previousAllowedPage.delete(tabId);
+            this.processingTabs.delete(tabId);
+            console.log(`🗑️ Tab ${tabId} removed — Layer 2 state cleaned up`);
+        });
     }
 
     async handleTabChange(tab) {

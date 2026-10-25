@@ -127,3 +127,18 @@ class LastEduUrlRequest(BaseModel):
 class SimulateBlockRequest(BaseModel):
     """Request model for simulating block for testing."""
     site: str = Field("example.com", description="Site to simulate blocking for")
+
+
+class YoutubeClassifyRequest(BaseModel):
+    """Request model for YouTube video classification (Layer 2)."""
+    video_id: str = Field(..., description="11-character YouTube video ID")
+    
+    @validator('video_id')
+    def validate_video_id(cls, v):
+        """Validate that video_id is an 11-character YouTube video ID (not a URL)."""
+        if not v:
+            raise ValueError('video_id is required and must not be empty')
+        import re
+        if not re.match(r'^[a-zA-Z0-9_-]{11}$', v):
+            raise ValueError('Invalid video_id format. Expected an 11-character YouTube video ID (not a URL).')
+        return v

@@ -5,6 +5,7 @@ from . import (
     analyze_focus,
     analyze_tab,
     analyze_posture,
+    analyze_youtube,
     intelligent_assistant,
     session,
 )

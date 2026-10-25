@@ -46,7 +46,10 @@ class Settings(BaseSettings):
     default_edu_url: str = (
         "https://www.youtube.com/embed/?listType=playlist&list=PL-osiE80TeTs4UjLw5MM6OjgkjFeUxCYH"
     )
-    
+
+    # YouTube API Key (for Layer 2 classification)
+    youtube_key: Optional[str] = None
+
     # Cache TTLs (in seconds)
     url_cache_ttl: int = 60
     jwks_cache_ttl: int = 300
@@ -91,6 +94,7 @@ class Settings(BaseSettings):
     class Config:
         env_file = ".env"
         case_sensitive = False
+        extra = "ignore"
 
 
 @lru_cache()

@@ -192,13 +192,22 @@ class SimulateBlockResponse(BaseResponse):
     result: Dict[str, Any]
 
 
-class VoiceAssistantResponse(BaseModel):
-    """Response model for intelligent AI assistant."""
+class YoutubeClassifyResponse(BaseResponse):
+    """Response model for YouTube video classification (Layer 2)."""
     success: bool = Field(..., description="Request success status")
-    response: str = Field(..., description="AI assistant response")
-    action: Optional[str] = Field(None, description="Action taken by AI")
-    motivation: Optional[str] = Field(None, description="Motivational message")
-    user_state: Optional[str] = Field(None, description="Current user state")
-    insights: Optional[List[str]] = Field(default_factory=list, description="Insights and recommendations")
-    recommendations: Optional[List[str]] = Field(default_factory=list, description="Actionable recommendations")
+    classification: str = Field(..., description="Classification: EDUCATION_WORK, DISTRACTION, or ERROR")
+    video_id: str
+    raw_result: Optional[str] = None
+    error: Optional[str] = None
+    cached: bool = False
     timestamp: str = Field(default_factory=lambda: datetime.utcnow().isoformat() + "Z")
+
+
+class VoiceAssistantResponse(BaseResponse):
+    """Response model for intelligent voice assistant."""
+    response: str = Field(..., description="Assistant response text")
+    action: str = Field(..., description="Action taken")
+    motivation: str = Field(..., description="Motivational message")
+    user_state: str = Field(..., description="Current user state")
+    insights: List[str] = Field(default_factory=list, description="Insights provided")
+    recommendations: List[str] = Field(default_factory=list, description="Recommendations")

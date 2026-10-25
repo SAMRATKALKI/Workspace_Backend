@@ -60,6 +60,18 @@ async def get_database() -> AsyncIOMotorDatabase:
                 async def create_indexes(self, index_specs):
                     logger.info(f"🔍 Mock create_indexes: {index_specs}")
                     return type('MockResult', (), {})()
+                
+                async def find_one(self, filter=None):
+                    logger.info(f"📋 Mock find_one: {filter}")
+                    return None
+                
+                async def update_one(self, filter, update, upsert=False):
+                    logger.info(f"📝 Mock update_one: {filter}")
+                    return type('MockUpdateResult', (), {'modified_count': 1, 'matched_count': 1, 'upserted_id': None})()
+                
+                async def delete_one(self, filter):
+                    logger.info(f"🗑️ Mock delete_one: {filter}")
+                    return type('MockDeleteResult', (), {'deleted_count': 1})()
             
             _database = MockDatabase()
             return _database

@@ -6,10 +6,22 @@ routes, and startup/shutdown events. It follows clean architecture
 principles with proper separation of concerns.
 """
 
-import logging
 import os
-import re
 import sys
+
+# ── Unicode fix (Windows) ────────────────────────────────────────────────────
+# Ensure UTF-8 encoding is used at every level BEFORE any imports that might
+# trigger encoding issues (e.g., YVF model.py contains Hindi Unicode text).
+os.environ["PYTHONUTF8"] = "1"
+os.environ["PYTHONIOENCODING"] = "utf-8:replace"
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+# ─────────────────────────────────────────────────────────────────────────────
+
+import logging
+import re
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Response, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -29,6 +41,7 @@ from app.api.routes import (
     analyze_focus,
     analyze_tab,
     analyze_posture,
+    analyze_youtube,
     intelligent_assistant,
     session,
     metrics
@@ -104,31 +117,22 @@ def setup_middleware():
     
     # CORS middleware
     if settings.enable_cors:
-        setup_cors_middleware()
-        logger.info("🌐 CORS middleware enabled")
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=settings.allowed_origins,
+            allow_origin_regex=r"https://.*\.vercel\.app|chrome-extension://.*",
+            allow_credentials=True,
+            allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH", "HEAD"],
+            allow_headers=["*"],
+            expose_headers=["*"],
+            max_age=3600,
+        )
+        
+        logger.info(f"🌐 CORS configured with {len(settings.allowed_origins)} origins + regex patterns")
     
     # Error handlers
     setup_error_handlers(app)
     logger.info("🛡️ Error handlers configured")
-
-
-def setup_cors_middleware():
-    """Configure CORS middleware with dynamic origin handling."""
-    settings = get_settings()
-    
-    # Add CORS middleware
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=settings.allowed_origins,
-        allow_origin_regex=r"https://.*\.vercel\.app",  # Allow all Vercel deployments
-        allow_credentials=True,
-        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH", "HEAD"],
-        allow_headers=["*"],
-        expose_headers=["*"],
-        max_age=3600,  # Cache preflight requests for 1 hour
-    )
-    
-    logger.info(f"🌐 CORS configured with {len(settings.allowed_origins)} origins")
 
 
 def setup_routes():
@@ -142,6 +146,7 @@ def setup_routes():
     app.include_router(analyze_focus.router)
     app.include_router(analyze_tab.router)
     app.include_router(analyze_posture.router)
+    app.include_router(analyze_youtube.router)
     
     # AI Assistant routes
     app.include_router(intelligent_assistant.router)
@@ -155,40 +160,6 @@ def setup_routes():
         logger.info("📊 Metrics routes enabled")
     
     logger.info("🛣️ API routes configured")
-
-
-# Add explicit OPTIONS handler for preflight requests
-@app.options("/{full_path:path}")
-async def options_handler(request: Request, full_path: str):
-    """
-    Handle OPTIONS preflight requests with dynamic origin.
-    
-    This ensures proper CORS handling for browser extensions.
-    """
-    settings = get_settings()
-    origin = request.headers.get("origin")
-    
-    # Check if origin is allowed
-    is_allowed = False
-    if origin:
-        if origin in settings.allowed_origins:
-            is_allowed = True
-        elif re.match(r"https://.*\.vercel\.app", origin):
-            is_allowed = True
-    
-    response = Response()
-    if is_allowed and origin:
-        response.headers["Access-Control-Allow-Origin"] = origin
-        response.headers["Access-Control-Allow-Credentials"] = "true"
-    else:
-        # Default to first allowed origin if no origin or not allowed
-        response.headers["Access-Control-Allow-Origin"] = settings.allowed_origins[0] if settings.allowed_origins else "*"
-    
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS, PATCH, HEAD"
-    response.headers["Access-Control-Allow-Headers"] = "*"
-    response.headers["Access-Control-Max-Age"] = "3600"
-    
-    return response
 
 
 # Initialize application components
