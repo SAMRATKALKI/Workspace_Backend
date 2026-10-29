@@ -111,8 +111,8 @@ def classify_video(video_id: str) -> dict:
     # Load classifier lazily.
     try:
         classifier_fn, working_dir = _get_classifier()
-    except FileNotFoundError as exc:
-        logger.error(f"[WorkSpace][L2] YVF model not found: {exc}")
+    except (FileNotFoundError, ImportError) as exc:
+        logger.error(f"[WorkSpace][L2] YVF classifier load failed: {exc}")
         return {
             "classification": "ERROR",
             "raw_result": None,

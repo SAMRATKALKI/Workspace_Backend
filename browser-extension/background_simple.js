@@ -883,38 +883,36 @@ class WorkSpaceMonitor {
             this.blockedCount++;
             this.lastBlockAt = Date.now();
             
-            // METHOD 1: Try to redirect to blocked page
+            // METHOD 1: Redirect to the previous allowed/educational page (same as Layer 2).
+            // No blocked.html interstitial — a distraction is handled by redirect or removal.
             try {
-                const blockedUrl = chrome.runtime.getURL('blocked.html') + 
-                    '?url=' + encodeURIComponent(tab.url) + 
-                    '&reason=' + encodeURIComponent('Distracting content detected');
-                
-                await chrome.tabs.update(tab.id, { url: blockedUrl });
+                const previousAllowedUrl = this.previousAllowedPage.get(tab.id);
+                const redirectTarget = previousAllowedUrl || 'chrome://newtab/';
+                console.log(`[WorkSpace] blockTab redirect target: ${redirectTarget}`);
+                await chrome.tabs.update(tab.id, { url: redirectTarget });
                 console.log(`✅ Successfully redirected: ${domain}`);
-                
             } catch (redirectError) {
                 console.log(`⚠️ Redirect failed, trying direct close: ${redirectError.message}`);
-                
+
                 // METHOD 2: Direct tab close
                 try {
                     await chrome.tabs.remove(tab.id);
                     console.log(`✅ Successfully closed tab: ${domain}`);
-                    
+
                 } catch (closeError) {
                     console.log(`⚠️ Tab close failed, trying content script: ${closeError.message}`);
-                    
+
                     // METHOD 3: Force close via content script
                     try {
                         await chrome.scripting.executeScript({
                             target: { tabId: tab.id },
                             func: () => {
                                 window.close();
-                                // Alternative: redirect to blank page
                                 window.location.href = 'about:blank';
                             }
                         });
                         console.log(`✅ Force closed tab via content script: ${domain}`);
-                        
+
                     } catch (scriptError) {
                         console.log(`❌ All blocking methods failed: ${scriptError.message}`);
                     }
