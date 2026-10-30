@@ -24,6 +24,9 @@ class WorkSpaceMonitor {
         // Layer 2: previous allowed/educational page URL per tab (keyed by tabId)
         // Tracks the most recent valid educational/allowed page before a distraction
         this.previousAllowedPage = new Map();
+        // Layer 2: previous user activity per tab (keyed by tabId)
+        // Tracks the URL or video state the user was in before a distraction, for fallback redirect
+        this.previousUserActivity = new Map();
         // Layer 2 -> Layer 3 handoff queue (Layer 3 not implemented yet)
         this.layer3Queue = [];
         
@@ -317,6 +320,9 @@ class WorkSpaceMonitor {
             console.log('[WorkSpace][L2] YouTube page detected');
             console.log('[WorkSpace][L2] No video ID');
             console.log('[WorkSpace][L2] No Layer 2 classification');
+            // Track YouTube homepage/search/channel as previous user activity
+            this.previousUserActivity.set(tabId, { url: url, type: 'youtube_homepage', timestamp: Date.now() });
+            console.log(`[WorkSpace][L2] PREVIOUS_USER_ACTIVITY (homepage) updated for tab ${tabId}: ${url}`);
             return;
         }
 
@@ -377,6 +383,8 @@ class WorkSpaceMonitor {
                 console.log('[WorkSpace][L2] ACTION → ALLOW');
                 // Track this educational YouTube video as a valid previous allowed page
                 this.previousAllowedPage.set(tabId, activeTab.url);
+                // Also track as previous user activity for Layer 2 fallback redirect
+                this.previousUserActivity.set(tabId, { url: activeTab.url, type: 'youtube_education', timestamp: Date.now() });
                 console.log(`[WorkSpace][L2] PREVIOUS_ALLOWED_PAGE updated for tab ${tabId}: ${activeTab.url}`);
             } else if (result.classification === 'DISTRACTION') {
                 console.log('[WorkSpace][L2] CLASSIFICATION → DISTRACTION');
@@ -464,10 +472,18 @@ class WorkSpaceMonitor {
             redirectTarget = previousAllowedUrl;
             console.log(`[WorkSpace][L2] REDIRECT_TARGET → ${redirectTarget}`);
         } else {
-            // No previous allowed page - use fallback
-            redirectTarget = 'chrome://newtab/';
-            console.log(`[WorkSpace][L2] NO_PREVIOUS_ALLOWED_PAGE`);
-            console.log(`[WorkSpace][L2] FALLBACK → ${redirectTarget}`);
+            // No previous allowed page — fall back to previous user activity (e.g. YouTube homepage/search)
+            const previousActivity = this.previousUserActivity.get(tab.id);
+            if (previousActivity && previousActivity.url) {
+                redirectTarget = previousActivity.url;
+                console.log(`[WorkSpace][L2] NO_PREVIOUS_ALLOWED_PAGE → using PREVIOUS_USER_ACTIVITY`);
+                console.log(`[WorkSpace][L2] REDIRECT_TARGET → ${redirectTarget}`);
+            } else {
+                // No previous activity at all - use fallback
+                redirectTarget = 'chrome://newtab/';
+                console.log(`[WorkSpace][L2] NO_PREVIOUS_ALLOWED_PAGE`);
+                console.log(`[WorkSpace][L2] FALLBACK → ${redirectTarget}`);
+            }
         }
 
         // Show Layer 2 distraction notification (custom message)
@@ -642,6 +658,7 @@ class WorkSpaceMonitor {
         chrome.tabs.onRemoved.addListener((tabId, removeInfo) => {
             this.layer2State.delete(tabId);
             this.previousAllowedPage.delete(tabId);
+            this.previousUserActivity.delete(tabId);
             this.processingTabs.delete(tabId);
             console.log(`🗑️ Tab ${tabId} removed — Layer 2 state cleaned up`);
         });
@@ -674,6 +691,8 @@ class WorkSpaceMonitor {
             console.log(`[WorkSpace][L1] ALLOWED_DOMAIN - allowing: ${classification.hostname}`);
             // Track this as a valid previous allowed page for this tab
             this.previousAllowedPage.set(tab.id, tab.url);
+            // Track previous user activity for Layer 2 fallback redirect
+            this.previousUserActivity.set(tab.id, { url: tab.url, type: 'allowed_domain', timestamp: Date.now() });
             console.log(`[WorkSpace][L1] PREVIOUS_ALLOWED_PAGE updated for tab ${tab.id}: ${tab.url}`);
             return;
         }
@@ -689,6 +708,7 @@ class WorkSpaceMonitor {
         console.log(`[WorkSpace][L1] ${classification.category} (${classification.hostname}) - non-YouTube, awaiting Layer 3 (allowing for now)`);
         // Track non-YouTube allowed pages as previous allowed pages
         this.previousAllowedPage.set(tab.id, tab.url);
+        this.previousUserActivity.set(tab.id, { url: tab.url, type: 'non_youtube', timestamp: Date.now() });
         console.log(`[WorkSpace][L1] PREVIOUS_ALLOWED_PAGE updated for tab ${tab.id}: ${tab.url}`);
         return;
 
@@ -887,7 +907,21 @@ class WorkSpaceMonitor {
             // No blocked.html interstitial — a distraction is handled by redirect or removal.
             try {
                 const previousAllowedUrl = this.previousAllowedPage.get(tab.id);
-                const redirectTarget = previousAllowedUrl || 'chrome://newtab/';
+                
+                let redirectTarget;
+                if (previousAllowedUrl) {
+                    redirectTarget = previousAllowedUrl;
+                } else {
+                    // No previous allowed page — fall back to previous user activity (e.g. YouTube homepage/search)
+                    const previousActivity = this.previousUserActivity.get(tab.id);
+                    if (previousActivity && previousActivity.url) {
+                        redirectTarget = previousActivity.url;
+                    } else {
+                        // No previous activity at all - use fallback
+                        redirectTarget = 'chrome://newtab/';
+                    }
+                }
+                
                 console.log(`[WorkSpace] blockTab redirect target: ${redirectTarget}`);
                 await chrome.tabs.update(tab.id, { url: redirectTarget });
                 console.log(`✅ Successfully redirected: ${domain}`);
