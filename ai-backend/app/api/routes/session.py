@@ -8,6 +8,7 @@ retrieving, updating, and listing study sessions.
 import logging
 from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.requests import SessionStartRequest, SessionEndRequest
 from app.models.responses import (
     SessionStartResponse, 
@@ -18,6 +19,7 @@ from app.models.responses import (
 )
 from app.services.session_service import SessionService
 from app.core.auth import get_current_user, get_optional_user
+from app.core.database import get_db
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +29,8 @@ router = APIRouter(prefix="/session", tags=["Sessions"])
 @router.post("/start", response_model=SessionStartResponse)
 async def start_session(
     request: SessionStartRequest,
-    current_user=Depends(get_optional_user)
+    current_user=Depends(get_optional_user),
+    session: AsyncSession = Depends(get_db),
 ):
     """
     Start a new study session.
@@ -54,7 +57,8 @@ async def start_session(
         session = await SessionService.create_session(
             subject=request.subject,
             user_id=user_id,
-            goal_minutes=request.goal_minutes
+            goal_minutes=request.goal_minutes,
+            session=session,
         )
         
         return SessionStartResponse(
@@ -73,7 +77,8 @@ async def start_session(
 @router.get("/{session_id}", response_model=SessionGetResponse)
 async def get_session(
     session_id: str,
-    current_user=Depends(get_current_user)
+    current_user=Depends(get_current_user),
+    session: AsyncSession = Depends(get_db),
 ):
     """
     Retrieve session by ID.
@@ -92,7 +97,7 @@ async def get_session(
         logger.debug(f"🔍 Retrieving session: {session_id}")
         
         # Get session
-        session = await SessionService.get_session(session_id)
+        session = await SessionService.get_session(session_id, session=session)
         if not session:
             raise HTTPException(status_code=404, detail="Session not found")
         
@@ -118,7 +123,8 @@ async def get_session(
 async def end_session(
     session_id: str,
     request: SessionEndRequest,
-    current_user=Depends(get_current_user)
+    current_user=Depends(get_current_user),
+    session: AsyncSession = Depends(get_db),
 ):
     """
     End a session and save results.
@@ -138,7 +144,7 @@ async def end_session(
         logger.debug(f"📊 Ending session: {session_id}")
         
         # Verify session exists and user owns it
-        existing_session = await SessionService.get_session(session_id)
+        existing_session = await SessionService.get_session(session_id, session=session)
         if not existing_session:
             raise HTTPException(status_code=404, detail="Session not found")
         
@@ -152,7 +158,8 @@ async def end_session(
             average_focus=request.average_focus,
             scores=request.scores,
             timeline=request.timeline,
-            sites=request.sites
+            sites=request.sites,
+            session=session,
         )
         
         return SessionEndResponse(
@@ -173,7 +180,8 @@ async def end_session(
 @router.get("/user/{user_id}", response_model=UserSessionsResponse)
 async def get_user_sessions(
     user_id: str,
-    current_user=Depends(get_current_user)
+    current_user=Depends(get_current_user),
+    session: AsyncSession = Depends(get_db),
 ):
     """
     Get all sessions for a user.
@@ -197,7 +205,7 @@ async def get_user_sessions(
         logger.debug(f"👤 Retrieving sessions for user: {user_id}")
         
         # Get user sessions
-        sessions = await SessionService.get_user_sessions(user_id)
+        sessions = await SessionService.get_user_sessions(user_id, session=session)
         
         return UserSessionsResponse(
             success=True,
@@ -212,7 +220,9 @@ async def get_user_sessions(
 
 
 @router.get("/focus/current", response_model=FocusSessionResponse)
-async def get_current_focus_session():
+async def get_current_focus_session(
+    session: AsyncSession = Depends(get_db),
+):
     """
     Get current focus session information.
     
@@ -227,7 +237,7 @@ async def get_current_focus_session():
         logger.debug("🔄 Retrieving current focus session")
         
         # Get active sessions
-        active_sessions = await SessionService.get_active_sessions()
+        active_sessions = await SessionService.get_active_sessions(session=session)
         
         if active_sessions:
             # Get the most recent active session

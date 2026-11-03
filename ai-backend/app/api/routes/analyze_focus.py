@@ -7,11 +7,13 @@ user attention and concentration levels.
 
 import logging
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.requests import FocusAnalyzeRequest
 from app.models.responses import FocusAnalysisResponse
 from app.services.focus_service import FocusService
 from app.services.session_service import SessionService
 from app.core.auth import get_optional_user
+from app.core.database import get_db
 
 logger = logging.getLogger(__name__)
 
@@ -21,7 +23,8 @@ router = APIRouter(prefix="/analyze", tags=["Analysis"])
 @router.post("/focus", response_model=FocusAnalysisResponse)
 async def analyze_focus(
     request: FocusAnalyzeRequest,
-    current_user=Depends(get_optional_user)
+    current_user=Depends(get_optional_user),
+    session: AsyncSession = Depends(get_db),
 ):
     """
     Analyze user focus from video frame data.
@@ -52,7 +55,8 @@ async def analyze_focus(
                     content_type=result.content_type,
                     distraction_score=result.distraction_score,
                     focus_score=result.focus_score,
-                    fatigue_score=result.fatigue_score
+                    fatigue_score=result.fatigue_score,
+                    session=session
                 )
             except Exception as e:
                 logger.warning(f"⚠️ Failed to record focus analysis event: {e}")

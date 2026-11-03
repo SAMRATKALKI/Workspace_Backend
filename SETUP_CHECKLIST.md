@@ -10,7 +10,7 @@ WorkSpace is a tiered focus-enforcement system that blocks distracting websites 
 
 - **Chrome Extension (Manifest V3)** — local tab monitoring and blocking
 - **FastAPI AI Backend (Python)** — Layer 2 YouTube video classification and session management
-- **MongoDB** — session/event storage (optional; demo/mock mode works without it)
+- **PostgreSQL** — session/event storage (sessions/events); **MongoDB** — URL-cache storage (optional; demo/mock mode works without it)
 - **Youtube-Video-Filter (Python ML)** — YouTube video classifier using a pre-trained Keras ANN model
 - **Frontend (static HTML/CSS/JS)** — landing page and dashboard (standalone, not wired to backend)
 - **Node.js Voice Assistant (Express)** — optional, port 4001, not wired

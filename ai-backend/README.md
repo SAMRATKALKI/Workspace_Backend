@@ -8,7 +8,7 @@ This backend is designed to be **detection-only and stateless**, focusing purely
 
 - **AI Detection**: Screen classification, focus scoring, posture analysis, tab classification
 - **No Enforcement**: No blocking decisions, no tab closing, no strictness levels
-- **Stateless**: No in-memory session storage, uses MongoDB for persistence
+- **Stateless**: No in-memory session storage, uses PostgreSQL for session/event persistence
 - **Clean Architecture**: Modular structure with proper separation of concerns
 
 ## 📁 Project Structure
@@ -177,7 +177,7 @@ The backend **only performs AI detection** and returns structured signals:
 - **No Blocking Decisions**: Pure classification without enforcement
 
 ### Session Management
-- **MongoDB Persistence**: No in-memory session storage
+- **PostgreSQL Persistence**: No in-memory session storage; sessions and events are persisted via repositories to PostgreSQL
 - **Event Tracking**: All analysis events are logged
 - **User Isolation**: Users can only access their own sessions
 
@@ -220,7 +220,7 @@ If these modules are not available, the backend provides mock implementations fo
 ### Caching Strategy
 - **URL Analysis Cache**: 60-second TTL for tab analysis results
 - **JWKS Cache**: 5-minute TTL for authentication keys
-- **MongoDB Indexes**: Optimized queries for sessions and events
+- **PostgreSQL Indexes**: Optimized queries for sessions and events (Alembic-managed schema); MongoDB for the URL cache
 
 ### Async Architecture
 - **Motor Driver**: Async MongoDB operations

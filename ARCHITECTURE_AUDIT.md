@@ -54,7 +54,7 @@ Workspace-new/
 │   │   │   ├── screen_service.py  # Screen analysis service wrapper (mock + AI)
 │   │   │   ├── face_analysis_service.py   # Face analysis with MediaPipe
 │   │   │   ├── tab_service.py     # Tab classification + URL caching
-│   │   │   ├── session_service.py # MongoDB session & event persistence
+│   │   │   ├── session_service.py # PostgreSQL session & event persistence (repository layer)
 │   │   │   └── intelligence_service.py    # AI assistant coaching logic
 │   │   ├── utils/
 │   │   │   ├── __init__.py
@@ -172,8 +172,8 @@ Workspace-new/
 [AI Detection] --(mock fallback if ai_modules missing)--> [Analysis Results]
     |
     v
-[SessionService.record_event()] --> [MongoDB Events Collection]
-[SessionService.create_session()] --> [MongoDB Sessions Collection]
+[SessionService.record_event()] --> [PostgreSQL SessionEvents]
+[SessionService.create_session()] --> [PostgreSQL Sessions]
 [TabService._cache_analysis()] --> [MongoDB URL Cache Collection]
 ```
 
@@ -367,7 +367,7 @@ Plus explicit OPTIONS handler at main.py:160 for dynamic CORS.
 | `FocusService` | `services/focus_service.py` | `analyze_focus()` | `ai_modules.analyzers` (mock fallback) |
 | `PostureService` | `services/posture_service.py` | `analyze_posture()` | Pure Python (random mock) |
 | `TabService` | `services/tab_service.py` | `analyze_tab()`, `_get_cached_analysis()`, `_cache_analysis()` | `ai_modules.analyzers` (mock fallback), MongoDB |
-| `SessionService` | `services/session_service.py` | `create_session()`, `get_session()`, `update_session()`, `get_user_sessions()`, `get_active_sessions()`, `record_event()` | MongoDB (Motor) |
+| `SessionService` | `services/session_service.py` | `create_session()`, `get_session()`, `update_session()`, `get_user_sessions()`, `get_active_sessions()`, `record_event()` | PostgreSQL (SQLAlchemy async) |
 | `IntelligenceService` | `services/intelligence_service.py` | `analyze_user_context()`, `process_voice_command()` | None (pure logic) |
 | `ScreenAnalysisService` | `services/screen_analysis_service.py` | `analyze_screenshot()`, `extract_text_from_image()`, `classify_content_type()` | cv2, numpy (not in requirements.txt - MISSING DEP) |
 | `FaceAnalysisService` | `services/face_analysis_service.py` | `analyze_frame()`, `calculate_eye_aspect_ratio()`, `estimate_gaze_direction()` | cv2, mediapipe (not in requirements.txt - MISSING DEP) |
@@ -1920,11 +1920,11 @@ npm run dev  # Port 4001
 
 ### Services Explained
 
-1. **AI Backend (FastAPI, port 8000)** — Main API server handling all AI analysis (screen, focus, posture, tab classification), session management, and AI assistant features. Connects to MongoDB for persistence.
+1. **AI Backend (FastAPI, port 8000)** — Main API server handling all AI analysis (screen, focus, posture, tab classification), session management, and AI assistant features. Connects to PostgreSQL for session/event persistence; MongoDB remains for the URL-cache path.
 
 2. **Voice Backend (Express, port 4001)** — Minimal voice assistant server with STT (`/listen`) and TTS (`/speak`) placeholder endpoints. Currently returns dummy data.
 
-3. **MongoDB (port 27017)** — Document database storing sessions, analysis events, and URL analysis cache. Indexes auto-created on startup.
+3. **PostgreSQL (port 5432)** — Relational database storing sessions and analysis events (schema managed by Alembic). **MongoDB (port 27017)** — Document database storing the URL analysis cache. Indexes auto-created on startup (Mongo) / Alembic (PostgreSQL).
 
 4. **Redis (port 6379)** — Included in docker-compose but not used by application code. Reserved for future distributed caching.
 
@@ -1972,11 +1972,11 @@ npm run dev  # Port 4001
    - YouTube → keyword-based educational/distraction detection
    - Other sites → keyword matching + mock classification
 5. Result cached in MongoDB (60-second TTL)
-6. If session active, event recorded in MongoDB events collection
+6. If session active, event recorded in PostgreSQL session_events table
 7. Extension receives analysis → decides whether to block/allow tab
 8. If blocked, extension closes tab and shows notification
 9. Focus sessions (camera frames) flow similarly through /analyze/focus
-10. Session data persisted in MongoDB for later retrieval
+10. Session data persisted in PostgreSQL for later retrieval
 ```
 
 ### Fresh Machine Setup

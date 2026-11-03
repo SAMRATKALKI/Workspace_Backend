@@ -7,11 +7,13 @@ AI-powered classification and distraction scoring.
 
 import logging
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.requests import ScreenAnalyzeRequest
 from app.models.responses import ScreenAnalysisResponse
 from app.services.screen_service import ScreenService
 from app.services.session_service import SessionService
 from app.core.auth import get_optional_user
+from app.core.database import get_db
 
 logger = logging.getLogger(__name__)
 
@@ -21,7 +23,8 @@ router = APIRouter(prefix="/analyze", tags=["Analysis"])
 @router.post("/screen", response_model=ScreenAnalysisResponse)
 async def analyze_screen(
     request: ScreenAnalyzeRequest,
-    current_user=Depends(get_optional_user)
+    current_user=Depends(get_optional_user),
+    session: AsyncSession = Depends(get_db),
 ):
     """
     Analyze screen content for educational value and distraction level.
@@ -51,7 +54,8 @@ async def analyze_screen(
                     event_type="screen_analysis",
                     content_type=result.content_type,
                     distraction_score=result.distraction_score,
-                    focus_score=result.focus_score
+                    focus_score=result.focus_score,
+                    session=session
                 )
             except Exception as e:
                 logger.warning(f"⚠️ Failed to record screen analysis event: {e}")

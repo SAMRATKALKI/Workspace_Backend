@@ -21,7 +21,7 @@ class VoiceCommandRequest(BaseModel):
     user_context: Optional[Dict[str, Any]] = Field(None, description="Current user context data")
 
 
-class ScreenAnalyzeRequest(BaseModel):
+class ScreenAnalyzeRequest(BaseRequest):
     """Request model for screen analysis."""
     screenshot_data: str = Field(..., description="Base64 encoded screenshot data")
     
@@ -36,7 +36,7 @@ class ScreenAnalyzeRequest(BaseModel):
         return v
 
 
-class FocusAnalyzeRequest(BaseModel):
+class FocusAnalyzeRequest(BaseRequest):
     """Request model for focus analysis."""
     frame_data: str = Field(..., description="Base64 encoded frame data")
     
@@ -48,14 +48,14 @@ class FocusAnalyzeRequest(BaseModel):
         return v
 
 
-class TabAnalyzeRequest(BaseModel):
+class TabAnalyzeRequest(BaseRequest):
     """Request model for tab analysis."""
     url: str = Field(..., description="Tab URL")
     title: Optional[str] = Field(None, description="Tab title")
     timestamp: Optional[int] = Field(None, description="Unix timestamp")
 
 
-class PostureAnalyzeRequest(BaseModel):
+class PostureAnalyzeRequest(BaseRequest):
     """Request model for posture analysis."""
     frame_data: str = Field(..., description="Base64 encoded frame data")
 

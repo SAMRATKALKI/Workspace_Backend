@@ -3,11 +3,30 @@ Database configuration and connection management.
 
 This module handles MongoDB connections using Motor (async driver)
 and provides database dependency injection for FastAPI.
+
+It also exposes the PostgreSQL infrastructure (SQLAlchemy async engine,
+async session factory and FastAPI dependency) used by the upcoming
+PostgreSQL-backed repositories/services during the database migration.
+
+The MongoDB and PostgreSQL connection paths are intentionally kept separate:
+
+    get_database()
+        -> MongoDB database (Motor / AsyncIOMotorClient)
+
+    get_db()
+        -> PostgreSQL AsyncSession (SQLAlchemy / asyncpg)
 """
 
 import logging
-from typing import AsyncGenerator
+from typing import AsyncGenerator, Optional
+
 from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 from .config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -15,6 +34,103 @@ logger = logging.getLogger(__name__)
 # Global database client and instance
 _motor_client: AsyncIOMotorClient = None
 _database: AsyncIOMotorDatabase = None
+
+# Global PostgreSQL async engine and async session factory
+_async_engine: Optional[AsyncEngine] = None
+_async_session_factory = None
+
+
+def get_async_engine() -> AsyncEngine:
+    """
+    Get the shared SQLAlchemy AsyncEngine for PostgreSQL.
+
+    The engine is created once from the configured DATABASE_URL
+    (postgresql+asyncpg) and reused via SQLAlchemy connection pooling.
+
+    Returns:
+        AsyncEngine: SQLAlchemy asynchronous engine
+
+    Raises:
+        RuntimeError: If database_url is not configured
+    """
+    global _async_engine, _async_session_factory
+
+    if _async_engine is None or _async_session_factory is None:
+        settings = get_settings()
+
+        if not settings.database_url:
+            raise RuntimeError(
+                "❌ DATABASE_URL is not configured for PostgreSQL"
+            )
+
+        _async_engine = create_async_engine(
+            settings.database_url,
+            echo=False,
+            pool_pre_ping=True,
+        )
+
+        _async_session_factory = async_sessionmaker(
+            bind=_async_engine,
+            class_=AsyncSession,
+            expire_on_commit=False,
+        )
+
+    return _async_engine
+
+
+def get_async_session_factory() -> async_sessionmaker:
+    """
+    Get the reusable SQLAlchemy async session factory for PostgreSQL.
+
+    Returns:
+        async_sessionmaker: Async session factory bound to the PostgreSQL engine
+    """
+    global _async_session_factory
+
+    if _async_session_factory is None:
+        _async_session_factory = async_sessionmaker(
+            bind=get_async_engine(),
+            class_=AsyncSession,
+            expire_on_commit=False,
+        )
+
+    return _async_session_factory
+
+
+async def get_db() -> AsyncGenerator[AsyncSession, None]:
+    """
+    Get PostgreSQL database session using dependency injection pattern.
+
+    Provides an AsyncSession to future FastAPI routes/services.
+
+    Yields:
+        AsyncSession: SQLAlchemy async session
+
+    Note:
+        Transaction/commit policy belongs to the repository/service layer
+        and will be designed in a later phase.
+    """
+    async_session = get_async_session_factory()()
+    try:
+        yield async_session
+    finally:
+        await async_session.close()
+
+
+async def close_postgresql_connection() -> None:
+    """
+    Dispose the SQLAlchemy async engine (PostgreSQL cleanup).
+
+    Called during application shutdown. The existing MongoDB cleanup
+    (close_database_connection) remains fully independent.
+    """
+    global _async_engine, _async_session_factory
+
+    if _async_engine is not None:
+        await _async_engine.dispose()
+        _async_engine = None
+        _async_session_factory = None
+        logger.info("🔌 PostgreSQL connection closed")
 
 
 async def get_database() -> AsyncIOMotorDatabase:

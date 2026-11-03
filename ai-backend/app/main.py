@@ -31,7 +31,11 @@ from fastapi.responses import JSONResponse
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.core.config import get_settings
-from app.core.database import create_indexes, close_database_connection
+from app.core.database import (
+    close_database_connection,
+    close_postgresql_connection,
+    create_indexes,
+)
 from app.core.errors import setup_error_handlers
 from app.core.rate_limiting import RateLimitMiddleware
 from app.core.logging import RequestLoggingMiddleware
@@ -83,6 +87,12 @@ async def lifespan(app: FastAPI):
     
     # Shutdown
     logger.info("🛑 Shutting down WorkSpace AI Backend...")
+    try:
+        # Dispose SQLAlchemy async engine (PostgreSQL)
+        await close_postgresql_connection()
+        logger.info("✅ PostgreSQL shutdown completed")
+    except Exception as e:
+        logger.error(f"❌ PostgreSQL shutdown error: {e}")
     try:
         await close_database_connection()
         logger.info("✅ Shutdown completed")

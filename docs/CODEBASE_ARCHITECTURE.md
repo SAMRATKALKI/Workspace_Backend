@@ -256,7 +256,7 @@ Workspace-new/
 │           ├── face_analysis_service.py              [STANDBY — MediaPipe facial landmark signal extraction]
 │           ├── focus_service.py                      [STANDBY — Weighted aggregate focus index calculation]
 │           ├── posture_service.py                    [STANDBY — Ergonomic posture evaluation logic]
-│           ├── session_service.py                    [STANDBY — MongoDB study session state operations]
+│           ├── session_service.py                    [ACTIVE — PostgreSQL study session persistence via repositories]
 │           └── intelligence_service.py               [STANDBY — Contextual study coaching recommendations]
 ├── app/                                              [STANDBY / NOT WIRED — Standalone CV Subsystem]
 │   ├── main.py                                       [FastAPI biometric collection service]

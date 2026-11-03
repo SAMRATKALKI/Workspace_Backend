@@ -7,11 +7,13 @@ physical positioning and providing ergonomic recommendations.
 
 import logging
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.requests import PostureAnalyzeRequest
 from app.models.responses import PostureAnalysisResponse
 from app.services.posture_service import PostureService
 from app.services.session_service import SessionService
 from app.core.auth import get_optional_user
+from app.core.database import get_db
 
 logger = logging.getLogger(__name__)
 
@@ -21,7 +23,8 @@ router = APIRouter(prefix="/analyze", tags=["Analysis"])
 @router.post("/posture", response_model=PostureAnalysisResponse)
 async def analyze_posture(
     request: PostureAnalyzeRequest,
-    current_user=Depends(get_optional_user)
+    current_user=Depends(get_optional_user),
+    session: AsyncSession = Depends(get_db),
 ):
     """
     Analyze user posture from video frame data.
@@ -59,7 +62,8 @@ async def analyze_posture(
                     event_type="posture_analysis",
                     content_type="neutral",  # Posture doesn't classify content
                     distraction_score=distraction_score,
-                    focus_score=max(0, 100 - distraction_score)
+                    focus_score=max(0, 100 - distraction_score),
+                    session=session
                 )
             except Exception as e:
                 logger.warning(f"⚠️ Failed to record posture analysis event: {e}")
