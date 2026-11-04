@@ -67,6 +67,7 @@ function createChromeMock(store) {
                     return out;
                 },
                 set: async (obj) => {
+                    if (store.failWrites) throw new Error('Simulated storage.session write failure');
                     for (const [k, v] of Object.entries(obj)) store.data[k] = JSON.parse(JSON.stringify(v));
                 },
                 remove: async (keys) => {
@@ -135,7 +136,7 @@ async function bootWorker(store, backendResults, opts = {}) {
     monitor.reportLayer2Event = (e) => reported.push({ ...e });
 
     // Wait for init()'s restore-then-listen to finish.
-    await monitor.educationalRestoreTargetReady;
+    await monitor.educationalRestoreTargetsReady;
     await new Promise((r) => setTimeout(r, 0));
 
     return {

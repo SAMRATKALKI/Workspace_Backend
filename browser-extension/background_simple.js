@@ -4,8 +4,11 @@ try {
     console.warn('[WorkSpace] importScripts(youtube_utils.js) failed or not in worker context:', e);
 }
 
-// Layer 2: chrome.storage.session key holding the educational YouTube restore target.
-const EDUCATIONAL_TARGET_KEY = 'layer2EducationalRestoreTarget';
+// Layer 2: chrome.storage.session key holding the per-tab educational YouTube restore targets.
+// Stored as { [tabId]: { videoId, url, updatedAt } }.
+const EDUCATIONAL_TARGETS_KEY = 'layer2EducationalRestoreTargets';
+// Layer 2: fallback destination when the current tab has no usable educational target.
+const LAYER2_FALLBACK_URL = 'https://www.youtube.com/';
 
 class WorkSpaceMonitor {
     constructor() {
@@ -24,15 +27,21 @@ class WorkSpaceMonitor {
         this.layer2State = new Map();
         // Layer 2: in-memory cache for YouTube video classifications keyed by videoId
         this.youtubeClassificationCache = new Map();
-        // Layer 2: last successfully classified educational YouTube video.
-        // The single authoritative restore target for Layer 2 distraction enforcement.
-        // Value: { videoId, url, updatedAt } | null
+        // Layer 2: last successfully classified educational YouTube video PER TAB.
+        // The single authoritative restore source for Layer 2 distraction enforcement.
+        // Map<tabId, { videoId, url, updatedAt }>
         // Persisted in chrome.storage.session so it survives service-worker suspension.
-        this.educationalRestoreTarget = null;
-        // Layer 2: resolves once the persisted restore target has been loaded.
-        // Enforcement awaits this first so the restore target is never read before
-        // it has been restored (see restoreEducationalTarget()).
-        this.educationalRestoreTargetReady = this.restoreEducationalTarget();
+        this.educationalRestoreTargets = new Map();
+        // Layer 2: resolves once the persisted restore targets have been loaded.
+        // Enforcement awaits this first so a target is never read before it is restored
+        // (see restoreEducationalTargets()).
+        this.educationalRestoreTargetsReady = this.restoreEducationalTargets();
+        // Layer 2: serialises chrome.storage.session writes so that concurrent updates
+        // from different tabs can never persist an older snapshot over a newer one.
+        this.educationalTargetsWriteChain = Promise.resolve();
+        // Layer 2: true once a storage write has failed. The next successful write
+        // re-syncs the full map to storage.
+        this.educationalTargetsNeedsResync = false;
         // Layer 2: previous allowed/educational page URL per tab (keyed by tabId).
         // NOT used for Layer 2 restore decisions; retained for other existing features.
         this.previousAllowedPage = new Map();
@@ -134,7 +143,7 @@ class WorkSpaceMonitor {
         // Wire up listeners immediately so no Chrome event is missed, but only start
         // processing navigations once the persisted Layer 2 restore target is loaded.
         // This keeps the restore target from being read before it is restored.
-        this.educationalRestoreTargetReady
+        this.educationalRestoreTargetsReady
             .then(() => {
                 this.setupMessageListeners();
                 this.setupTabListeners();
@@ -175,84 +184,147 @@ class WorkSpaceMonitor {
     }
 
     /**
-     * Load the persisted educational restore target from chrome.storage.session.
-     * Missing/malformed/invalid data is discarded safely (target left null).
+     * Load the persisted per-tab educational restore targets from chrome.storage.session.
+     * Each entry is validated independently; malformed/invalid entries are discarded
+     * (and removed from storage) rather than trusted.
      */
-    async restoreEducationalTarget() {
+    async restoreEducationalTargets() {
         try {
             if (!chrome.storage || !chrome.storage.session) {
-                console.log('[Layer2] chrome.storage.session unavailable — restore target not persisted');
+                console.log('[Layer2] chrome.storage.session unavailable — restore targets not persisted');
                 return;
             }
-            const stored = await chrome.storage.session.get([EDUCATIONAL_TARGET_KEY]);
-            const value = stored ? stored[EDUCATIONAL_TARGET_KEY] : null;
-            if (!value) return;
+            const stored = await chrome.storage.session.get([EDUCATIONAL_TARGETS_KEY]);
+            const raw = stored ? stored[EDUCATIONAL_TARGETS_KEY] : null;
+            if (!raw || typeof raw !== 'object') return;
 
-            const validated = this.parseEducationalTargetUrl(value.url);
-            if (!validated) {
-                console.log('[Layer2] Stored restore target is invalid, discarding:', value.url);
-                this.reportLayer2Event({
-                    event: 'STALE_RESULT',
-                    url: typeof value.url === 'string' ? value.url : undefined,
-                    reason: 'INVALID_PERSISTED_TARGET'
-                });
-                try {
-                    await chrome.storage.session.remove([EDUCATIONAL_TARGET_KEY]);
-                } catch (removeError) {
-                    console.log('[Layer2] Failed to clear invalid restore target:', removeError.message);
+            const invalidKeys = [];
+            for (const [key, value] of Object.entries(raw)) {
+                const tabId = Number(key);
+                const validTabId = /^\d+$/.test(key) && Number.isSafeInteger(tabId) && tabId >= 0;
+                const validated = validTabId && value ? this.parseEducationalTargetUrl(value.url) : null;
+
+                if (!validated) {
+                    invalidKeys.push(key);
+                    console.log(`[Layer2] Discarding invalid persisted restore target for tab ${key}:`, value && value.url);
+                    this.reportLayer2Event({
+                        event: 'STALE_RESULT',
+                        url: value && typeof value.url === 'string' ? value.url : undefined,
+                        tab_id: validTabId ? tabId : undefined,
+                        reason: 'INVALID_PERSISTED_TARGET'
+                    });
+                    continue;
                 }
-                return;
+
+                this.educationalRestoreTargets.set(tabId, {
+                    videoId: validated.videoId,
+                    url: validated.url,
+                    updatedAt: typeof value.updatedAt === 'number' ? value.updatedAt : Date.now()
+                });
+                console.log(`[Layer2] Restore target restored for tab ${tabId}: ${validated.url}`);
             }
 
-            this.educationalRestoreTarget = {
-                videoId: validated.videoId,
-                url: validated.url,
-                updatedAt: typeof value.updatedAt === 'number' ? value.updatedAt : Date.now()
-            };
-            console.log(`[Layer2] Restore target restored from session: ${this.educationalRestoreTarget.url}`);
-            this.reportLayer2Event({
-                event: 'EDUCATION_STORED',
-                video_id: validated.videoId,
-                url: validated.url,
-                reason: 'RESTORED_FROM_SESSION'
-            });
+            const restored = this.educationalRestoreTargets.size;
+            if (restored > 0) {
+                this.reportLayer2Event({
+                    event: 'EDUCATION_STORED',
+                    reason: `RESTORED_FROM_SESSION:${restored}`
+                });
+            }
+
+            if (invalidKeys.length > 0) {
+                try {
+                    const cleaned = this.serializeEducationalTargets();
+                    await chrome.storage.session.set({ [EDUCATIONAL_TARGETS_KEY]: cleaned });
+                } catch (cleanError) {
+                    console.log('[Layer2] Failed to clear invalid restore targets:', cleanError && cleanError.message);
+                }
+            }
         } catch (error) {
-            console.log('[Layer2] Failed to restore educational target:', error && error.message);
+            console.log('[Layer2] Failed to restore educational targets:', error && error.message);
         }
     }
 
     /**
-     * Persist the restore target. Failure is non-fatal: the in-memory target
-     * remains authoritative for the current service-worker lifetime.
+     * Snapshot the in-memory map into a storage-compatible object.
      */
-    persistEducationalTarget(target) {
-        try {
-            if (!chrome.storage || !chrome.storage.session) return;
-            chrome.storage.session.set({ [EDUCATIONAL_TARGET_KEY]: target }).catch((error) => {
-                console.log('[Layer2] Failed to persist restore target:', error && error.message);
-            });
-        } catch (error) {
-            console.log('[Layer2] Failed to persist restore target:', error && error.message);
+    serializeEducationalTargets() {
+        const out = {};
+        for (const [tabId, target] of this.educationalRestoreTargets) {
+            out[String(tabId)] = { videoId: target.videoId, url: target.url, updatedAt: target.updatedAt };
         }
+        return out;
     }
 
     /**
-     * Record a successfully classified educational YouTube video as the restore target.
-     * Callers must already have validated the result is fresh (not stale).
+     * Persist the current in-memory map.
+     *
+     * Writes are serialised through a promise chain and each write snapshots the map
+     * at execution time, so concurrent updates from different tabs cannot let an
+     * older snapshot overwrite a newer one.
+     *
+     * Returns a promise that resolves true only once the storage write actually
+     * succeeded. Failure is non-fatal: the in-memory target stays authoritative for
+     * this worker's lifetime and the map is re-synced on the next successful write.
      */
-    storeEducationalTarget(videoId, url) {
+    persistEducationalTargets() {
+        this.educationalTargetsWriteChain = this.educationalTargetsWriteChain
+            .catch(() => {})
+            .then(async () => {
+                try {
+                    if (!chrome.storage || !chrome.storage.session) {
+                        this.educationalTargetsNeedsResync = true;
+                        return false;
+                    }
+                    // Snapshot inside the chain: always the freshest state.
+                    const snapshot = this.serializeEducationalTargets();
+                    await chrome.storage.session.set({ [EDUCATIONAL_TARGETS_KEY]: snapshot });
+                    this.educationalTargetsNeedsResync = false;
+                    return true;
+                } catch (error) {
+                    this.educationalTargetsNeedsResync = true;
+                    console.log('[Layer2] Failed to persist restore targets:', error && error.message);
+                    this.reportLayer2Event({
+                        event: 'CLASSIFICATION_ERROR',
+                        reason: 'RESTORE_TARGET_PERSIST_FAILED',
+                        error: error && error.message ? error.message : String(error)
+                    });
+                    return false;
+                }
+            });
+        return this.educationalTargetsWriteChain;
+    }
+
+    /**
+     * Record a successfully classified educational YouTube video as the restore
+     * target for ONE tab. Callers must already have validated the result is fresh.
+     */
+    storeEducationalTarget(tabId, videoId, url) {
         const validated = this.parseEducationalTargetUrl(url);
         if (!validated) {
             console.log(`[Layer2] Refusing to store invalid educational target: ${url}`);
             return false;
         }
-        const target = { videoId: validated.videoId, url: validated.url, updatedAt: Date.now() };
-        this.educationalRestoreTarget = target;
-        this.persistEducationalTarget(target);
+        this.educationalRestoreTargets.set(tabId, {
+            videoId: validated.videoId,
+            url: validated.url,
+            updatedAt: Date.now()
+        });
+        this.persistEducationalTargets();
         return true;
     }
 
-    // ---- end educational YouTube restore target ----
+    /**
+     * Forget one tab's restore target (tab closed, or its target was found invalid).
+     */
+    clearEducationalTarget(tabId, reason) {
+        if (!this.educationalRestoreTargets.has(tabId)) return;
+        this.educationalRestoreTargets.delete(tabId);
+        console.log(`[Layer2] Cleared restore target for tab ${tabId}${reason ? ` (${reason})` : ''}`);
+        this.persistEducationalTargets();
+    }
+
+    // ---- end educational YouTube restore targets ----
 
 
     // ---- Layer 1: Deterministic Domain Detection (local, no AI, no backend) ----
@@ -535,20 +607,22 @@ class WorkSpaceMonitor {
             if (result.classification === 'EDUCATION_WORK') {
                 console.log('[Layer2] Classification result: EDUCATION_WORK');
                 console.log('[Layer2] Enforcement action: ALLOW');
-                // Record this educational video as the authoritative Layer 2 restore target.
+                // Record this educational video as the restore target for THIS tab only.
                 // Reached only after the freshness checks above (tab exists + same video).
-                if (this.storeEducationalTarget(videoId, activeTab.url)) {
-                    console.log(`[Layer2] Educational restore target updated: ${this.educationalRestoreTarget.url}`);
+                if (this.storeEducationalTarget(tabId, videoId, activeTab.url)) {
+                    const storedTarget = this.educationalRestoreTargets.get(tabId);
+                    console.log(`[Layer2] Educational restore target updated for tab ${tabId}: ${storedTarget.url}`);
                     this.reportLayer2Event({
                         event: 'EDUCATION_STORED',
                         video_id: videoId,
-                        url: this.educationalRestoreTarget.url,
+                        url: storedTarget.url,
                         tab_id: tabId
                     });
                 }
             } else if (result.classification === 'DISTRACTION') {
                 console.log('[Layer2] Classification result: DISTRACTION');
-                console.log(`[Layer2] Educational restore target: ${this.educationalRestoreTarget ? this.educationalRestoreTarget.url : 'none'}`);
+                const currentTarget = this.educationalRestoreTargets.get(tabId);
+                console.log(`[Layer2] Educational restore target for tab ${tabId}: ${currentTarget ? currentTarget.url : 'none'}`);
                 console.log('[Layer2] Enforcement action: REDIRECT');
                 this.reportLayer2Event({
                     event: 'DISTRACTION_DETECTED',
@@ -637,8 +711,8 @@ class WorkSpaceMonitor {
         this.processingTabs.add(tab.id);
 
         try {
-            // Never read the restore target before the persisted one has been loaded.
-            await this.educationalRestoreTargetReady;
+            // Never read restore targets before the persisted ones have been loaded.
+            await this.educationalRestoreTargetsReady;
 
             if (!this.blockedSitesList.includes('youtube.com')) {
                 this.blockedSitesList.push('youtube.com');
@@ -653,34 +727,39 @@ class WorkSpaceMonitor {
                 ? extractYouTubeVideoId(distractionUrl)
                 : undefined;
 
-            // The only restore source for Layer 2.
-            const restoreTarget = this.educationalRestoreTarget;
+            // The only restore source for Layer 2: this tab's own educational target.
+            const restoreTarget = this.educationalRestoreTargets.get(tab.id);
             const validated = restoreTarget ? this.parseEducationalTargetUrl(restoreTarget.url) : null;
 
-            // Explicit reason for every way the target can be unavailable.
-            let unavailableReason = null;
+            // Decide the destination. Anything unusable falls back to the YouTube
+            // homepage — never chrome://newtab/, search results, or generic history.
+            let redirectTarget;
+            let fallbackReason = null;
             if (!restoreTarget) {
-                unavailableReason = 'NO_EDUCATIONAL_YOUTUBE_TARGET';
+                fallbackReason = 'NO_EDUCATIONAL_YOUTUBE_TARGET';
             } else if (!validated) {
-                unavailableReason = 'INVALID_EDUCATIONAL_TARGET';
+                fallbackReason = 'INVALID_EDUCATIONAL_TARGET';
+                this.clearEducationalTarget(tab.id, 'INVALID_EDUCATIONAL_TARGET');
             } else if (validated.videoId === distractionVideoId) {
-                unavailableReason = 'TARGET_IS_CURRENT_VIDEO';
+                fallbackReason = 'TARGET_IS_CURRENT_VIDEO';
+            } else {
+                redirectTarget = validated.url;
             }
 
-            if (unavailableReason) {
-                console.log(`[Layer2] No usable educational restore target for tab ${tab.id} (${unavailableReason}) — skipping enforcement`);
+            if (fallbackReason) {
+                redirectTarget = LAYER2_FALLBACK_URL;
+                console.log(`[Layer2] No usable educational restore target for tab ${tab.id} (${fallbackReason}) → falling back to ${redirectTarget}`);
                 this.reportLayer2Event({
                     event: 'ENFORCEMENT_SKIPPED',
                     video_id: distractionVideoId,
                     url: distractionUrl,
                     tab_id: tab.id,
-                    reason: unavailableReason
+                    reason: fallbackReason,
+                    target_url: redirectTarget
                 });
-                return;
             }
 
-            // Canonical educational watch URL — the only Layer 2 redirect destination.
-            const redirectTarget = validated.url;
+            // Canonical educational watch URL, or the YouTube homepage fallback.
             console.log(`[Layer2] Redirect target: ${redirectTarget}`);
 
             // Show Layer 2 distraction notification (custom message)
@@ -931,6 +1010,7 @@ class WorkSpaceMonitor {
             this.layer2State.delete(tabId);
             this.previousAllowedPage.delete(tabId);
             this.previousUserActivity.delete(tabId);
+            this.clearEducationalTarget(tabId, 'TAB_CLOSED');
             this.processingTabs.delete(tabId);
             console.log(`🗑️ Tab ${tabId} removed — Layer 2 state cleaned up`);
         });

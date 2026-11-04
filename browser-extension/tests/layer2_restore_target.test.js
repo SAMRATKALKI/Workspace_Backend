@@ -1,5 +1,5 @@
 /**
- * Layer 2 educational restore-target tests.
+ * Layer 2 per-tab educational restore-target tests.
  *
  * These exercise the REAL browser-extension/background_simple.js (loaded in a VM
  * with a mocked chrome API), not a reimplementation of its logic.
@@ -12,10 +12,14 @@
 const { bootWorker, createPersistentStore } = require('./layer2_harness');
 
 const A = 'aaaaaaaaaaa'; // educational
+const D = 'ddddddddddd'; // educational
+const E = 'eeeeeeeeeee'; // educational
 const B = 'bbbbbbbbbbb'; // distraction
 const C = 'ccccccccccc'; // distraction
-const D = 'ddddddddddd'; // educational
+const F = 'fffffffffff'; // distraction
 const watch = (id) => `https://www.youtube.com/watch?v=${id}`;
+const HOMEPAGE = 'https://www.youtube.com/';
+const STORE_KEY = 'layer2EducationalRestoreTargets';
 
 let passed = 0;
 let failed = 0;
@@ -30,229 +34,310 @@ function check(name, cond, extra) {
     }
 }
 
-function enforceEvents(w) {
-    return w.reported.filter((e) =>
+const enforceEvents = (w) =>
+    w.reported.filter((e) =>
         ['ENFORCEMENT', 'ENFORCEMENT_SUCCESS', 'ENFORCEMENT_FAILED', 'ENFORCEMENT_SKIPPED'].includes(e.event)
     );
-}
 
-async function test_educationThenDistraction_sameTab() {
+const targetFor = (w, tabId) => w.monitor.educationalRestoreTargets.get(tabId)?.videoId;
+const stored = (store) => store.data[STORE_KEY] || {};
+const lastUpdate = (w) => w.calls.update[w.calls.update.length - 1];
+
+// 1. Tab 1 watches educational A -> distraction -> redirect to A
+async function test_singleTabRedirect() {
     const store = createPersistentStore();
     const w = await bootWorker(store, { [A]: 'EDUCATION_WORK', [B]: 'DISTRACTION' });
 
     await w.navigate(1, watch(A));
-    const stored = w.reported.find((e) => e.event === 'EDUCATION_STORED');
-    check('1. EDUCATION_STORED emitted with video A', stored && stored.video_id === A && stored.url === watch(A), stored);
-    check('1. redirect target held in memory', w.monitor.educationalRestoreTarget?.videoId === A);
+    check('1. target stored for tab 1 only', targetFor(w, 1) === A && w.monitor.educationalRestoreTargets.size === 1);
+    check('1. EDUCATION_STORED carries tab_id 1', w.reported.find((e) => e.event === 'EDUCATION_STORED')?.tab_id === 1);
 
     await w.navigate(1, watch(B));
-    check('1. redirected to educational A', w.calls.update.length === 1 && w.calls.update[0].url === watch(A), w.calls.update);
-    check('1. redirected the SAME tab', w.calls.update[0]?.id === 1, w.calls.update);
-    check('1. never redirected to chrome://newtab/', !w.calls.update.some((u) => u.url.startsWith('chrome://')), w.calls.update);
-    check('1. ENFORCEMENT_SUCCESS reported', enforceEvents(w).some((e) => e.event === 'ENFORCEMENT_SUCCESS'), enforceEvents(w));
+    check('1. redirected same tab to A', w.calls.update.length === 1 && w.calls.update[0].id === 1 && w.calls.update[0].url === watch(A), w.calls.update);
+    check('1. no chrome:// destination', !w.calls.update.some((u) => u.url.startsWith('chrome://')), w.calls.update);
+    check('1. ENFORCEMENT_SUCCESS reported', enforceEvents(w).some((e) => e.event === 'ENFORCEMENT_SUCCESS'));
 }
 
-async function test_restartBetweenEducationAndDistraction() {
+// 2. Tab 2 watches educational B -> distraction -> redirect to B
+async function test_secondTabOwnTarget() {
     const store = createPersistentStore();
-    const w1 = await bootWorker(store, { [A]: 'EDUCATION_WORK' });
-    await w1.navigate(1, watch(A));
-    check('2. target persisted to chrome.storage.session', store.data.layer2EducationalRestoreTarget?.videoId === A, store.data);
-
-    // Service-worker termination: discard worker 1 entirely, keep the session store.
-    const w2 = await bootWorker(store, { [B]: 'DISTRACTION' });
-    check('2. restored target after restart', w2.monitor.educationalRestoreTarget?.videoId === A, w2.monitor.educationalRestoreTarget);
-
-    await w2.navigate(1, watch(B));
-    check('2. after restart, distraction redirects to A', w2.calls.update.length === 1 && w2.calls.update[0].url === watch(A), w2.calls.update);
+    const w = await bootWorker(store, { [D]: 'EDUCATION_WORK', [C]: 'DISTRACTION' });
+    await w.navigate(2, watch(D));
+    await w.navigate(2, watch(C));
+    check('2. tab 2 redirects to its own educational D', w.calls.update.length === 1 && w.calls.update[0].id === 2 && w.calls.update[0].url === watch(D), w.calls.update);
 }
 
-async function test_newerEducationWins() {
+// 3. Tab 1 and Tab 2 keep independent targets
+async function test_independentTargets() {
     const store = createPersistentStore();
-    const w = await bootWorker(store, { [A]: 'EDUCATION_WORK', [D]: 'EDUCATION_WORK', [B]: 'DISTRACTION' });
+    const w = await bootWorker(store, {
+        [A]: 'EDUCATION_WORK', [D]: 'EDUCATION_WORK', [B]: 'DISTRACTION', [C]: 'DISTRACTION',
+    });
     await w.navigate(1, watch(A));
-    await w.navigate(1, watch(D));
-    check('3. target updated to newest educational video D', w.monitor.educationalRestoreTarget?.videoId === D);
+    await w.navigate(2, watch(D));
+    check('3. two independent targets held', targetFor(w, 1) === A && targetFor(w, 2) === D, [...w.monitor.educationalRestoreTargets]);
+
     await w.navigate(1, watch(B));
-    check('3. redirects to D (not A)', w.calls.update.length === 1 && w.calls.update[0].url === watch(D), w.calls.update);
+    check('3. tab 1 -> A', lastUpdate(w).id === 1 && lastUpdate(w).url === watch(A), w.calls.update);
+    await w.navigate(2, watch(C));
+    check('3. tab 2 -> D', lastUpdate(w).id === 2 && lastUpdate(w).url === watch(D), w.calls.update);
+    check('3. tab 2 target unaffected by tab 1 activity', targetFor(w, 2) === D);
+    check('3. tab 1 target unaffected by tab 2 activity', targetFor(w, 1) === A);
 }
 
-async function test_distractionDoesNotOverwriteTarget() {
+// 4. Tab with no target -> distraction -> YouTube homepage
+async function test_noTargetFallsBackToHomepage() {
+    const store = createPersistentStore();
+    const w = await bootWorker(store, { [B]: 'DISTRACTION' });
+    await w.navigate(3, watch(B));
+
+    check('4. redirected to YouTube homepage', w.calls.update.length === 1 && w.calls.update[0].url === HOMEPAGE, w.calls.update);
+    check('4. not chrome://newtab/', !w.calls.update.some((u) => u.url.startsWith('chrome://')), w.calls.update);
+    const skipped = w.reported.find((e) => e.event === 'ENFORCEMENT_SKIPPED');
+    check('4. ENFORCEMENT_SKIPPED reason NO_EDUCATIONAL_YOUTUBE_TARGET', skipped?.reason === 'NO_EDUCATIONAL_YOUTUBE_TARGET', skipped);
+    check('4. ENFORCEMENT_SUCCESS reported', enforceEvents(w).some((e) => e.event === 'ENFORCEMENT_SUCCESS'));
+}
+
+// 5. Invalid stored target -> homepage + target removed
+async function test_invalidStoredTargetRemoved() {
+    const store = createPersistentStore();
+    store.data[STORE_KEY] = {
+        1: { videoId: 'x', url: 'chrome://newtab/', updatedAt: Date.now() },
+        2: { videoId: A, url: watch(A), updatedAt: Date.now() },
+    };
+    const w = await bootWorker(store, { [B]: 'DISTRACTION' });
+
+    check('5. invalid entry rejected on restore', targetFor(w, 1) === undefined, [...w.monitor.educationalRestoreTargets]);
+    check('5. valid entry restored alongside it', targetFor(w, 2) === A);
+    check('5. invalid entry removed from storage', !('1' in stored(store)) && '2' in stored(store), store.data[STORE_KEY]);
+
+    await w.navigate(1, watch(B));
+    check('5. tab 1 falls back to homepage', lastUpdate(w).url === HOMEPAGE, w.calls.update);
+}
+
+// 5b. Target becomes invalid at enforcement time -> cleared + homepage
+async function test_invalidTargetAtEnforcementCleared() {
+    const store = createPersistentStore();
+    const w = await bootWorker(store, { [B]: 'DISTRACTION' });
+    // Corrupt the in-memory target directly (simulates tampering after store).
+    w.monitor.educationalRestoreTargets.set(1, { videoId: 'zzz', url: 'not-a-url', updatedAt: Date.now() });
+
+    await w.navigate(1, watch(B));
+    check('5b. invalid in-memory target -> homepage', lastUpdate(w).url === HOMEPAGE, w.calls.update);
+    check('5b. invalid target cleared from tab', targetFor(w, 1) === undefined);
+    check('5b. cleared map persisted', !('1' in stored(store)), store.data[STORE_KEY]);
+}
+
+// 6. Target equals distracting video -> homepage
+async function test_targetIsCurrentVideo() {
+    const store = createPersistentStore();
+    // B is both the stored target and the distraction.
+    store.data[STORE_KEY] = { 1: { videoId: B, url: watch(B), updatedAt: Date.now() } };
+    const w = await bootWorker(store, { [B]: 'DISTRACTION' });
+
+    await w.navigate(1, watch(B));
+    check('6. redirects to homepage when target == distraction', lastUpdate(w).url === HOMEPAGE, w.calls.update);
+    check('6. reason TARGET_IS_CURRENT_VIDEO', w.reported.find((e) => e.event === 'ENFORCEMENT_SKIPPED')?.reason === 'TARGET_IS_CURRENT_VIDEO');
+}
+
+// 7. Distraction does not overwrite target
+async function test_distractionDoesNotOverwrite() {
     const store = createPersistentStore();
     const w = await bootWorker(store, { [A]: 'EDUCATION_WORK', [B]: 'DISTRACTION', [C]: 'DISTRACTION' });
     await w.navigate(1, watch(A));
     await w.navigate(1, watch(B));
-    check('4. target still A after first distraction', w.monitor.educationalRestoreTarget?.videoId === A);
+    check('7. target still A after distraction B', targetFor(w, 1) === A);
     await w.navigate(1, watch(C));
-    check('4. target still A after second distraction', w.monitor.educationalRestoreTarget?.videoId === A);
-    check('4. both distractions redirected to A', w.calls.update.length === 2 && w.calls.update.every((u) => u.url === watch(A)), w.calls.update);
+    check('7. target still A after distraction C', targetFor(w, 1) === A);
+    check('7. both distractions redirected to A', w.calls.update.map((u) => u.url).join(',') === `${watch(A)},${watch(A)}`, w.calls.update);
 }
 
-async function test_freshTabNoTarget() {
-    const store = createPersistentStore();
-    const w = await bootWorker(store, { [B]: 'DISTRACTION' });
-    await w.navigate(7, watch(B));
-    const skipped = w.reported.find((e) => e.event === 'ENFORCEMENT_SKIPPED');
-    check('5. ENFORCEMENT_SKIPPED with NO_EDUCATIONAL_YOUTUBE_TARGET', skipped?.reason === 'NO_EDUCATIONAL_YOUTUBE_TARGET', skipped);
-    check('5. no chrome.tabs.update call at all', w.calls.update.length === 0, w.calls.update);
-    check('5. no tab removed', w.calls.remove.length === 0);
-    check('5. no ENFORCEMENT_SUCCESS', !w.reported.some((e) => e.event === 'ENFORCEMENT_SUCCESS'));
-}
-
-async function test_classificationErrorKeepsTarget() {
+// 8. Classification error does not overwrite target
+async function test_errorDoesNotOverwrite() {
     const store = createPersistentStore();
     const w = await bootWorker(store, { [A]: 'EDUCATION_WORK', [B]: 'ERROR' });
     await w.navigate(1, watch(A));
     await w.navigate(1, watch(B));
-    check('6. target unchanged after classification error', w.monitor.educationalRestoreTarget?.videoId === A);
-    check('6. no redirect on classification error (fail-open)', w.calls.update.length === 0, w.calls.update);
-    check('6. CLASSIFICATION_ERROR emitted', w.reported.some((e) => e.event === 'CLASSIFICATION_ERROR'));
+    check('8. target unchanged after classification error', targetFor(w, 1) === A);
+    check('8. no redirect on error (fail-open)', w.calls.update.length === 0, w.calls.update);
+    check('8. CLASSIFICATION_ERROR reported', w.reported.some((e) => e.event === 'CLASSIFICATION_ERROR'));
 }
 
-async function test_staleEducationalResultDoesNotOverwrite() {
+// 9. Stale educational classification cannot overwrite newer target
+async function test_staleDoesNotOverwrite() {
     const store = createPersistentStore();
-    // Video D classification is slow: the user navigates away to B before it returns.
     let releaseD;
-    const delayD = (videoId) =>
-        videoId === D ? new Promise((r) => { releaseD = r; }) : Promise.resolve();
-
-    const w = await bootWorker(
-        store,
-        { [A]: 'EDUCATION_WORK', [D]: 'EDUCATION_WORK', [B]: 'DISTRACTION' },
-        { classifierDelay: delayD }
-    );
+    const delayD = (videoId) => (videoId === D ? new Promise((r) => { releaseD = r; }) : Promise.resolve());
+    const w = await bootWorker(store, { [A]: 'EDUCATION_WORK', [D]: 'EDUCATION_WORK', [E]: 'EDUCATION_WORK' }, { classifierDelay: delayD });
 
     await w.navigate(1, watch(A));
-    check('7. baseline target is A', w.monitor.educationalRestoreTarget?.videoId === A);
+    check('9. baseline target A', targetFor(w, 1) === A);
 
-    // Kick off education D but do not await it.
+    // Start classifying D for tab 1 but do not await.
     w.tabs.set(1, { id: 1, url: watch(D) });
     const pendingD = w.monitor.handleLayer2YouTube(w.tabs.get(1));
 
-    // User navigates to distraction B while D is still classifying.
-    w.tabs.set(1, { id: 1, url: watch(B) });
-    const pendingB = w.monitor.handleLayer2YouTube(w.tabs.get(1));
-    await pendingB;
+    // User moves on to E, which completes first.
+    w.tabs.set(1, { id: 1, url: watch(E) });
+    await w.monitor.handleLayer2YouTube(w.tabs.get(1));
+    check('9. newer educational E stored', targetFor(w, 1) === E);
 
-    // Now let the stale D result arrive.
+    // Now the stale D result arrives.
     releaseD();
     await pendingD;
 
-    check('7. stale education D did NOT overwrite target', w.monitor.educationalRestoreTarget?.videoId === A, w.monitor.educationalRestoreTarget);
-    check('7. STALE_RESULT reported for D', w.reported.some((e) => e.event === 'STALE_RESULT' && e.video_id === D), w.reported);
-    check('7. distraction B redirected to A', w.calls.update.length >= 1 && w.calls.update[0].url === watch(A), w.calls.update);
-    check('7. never redirected to stale D', !w.calls.update.some((u) => u.url === watch(D)), w.calls.update);
+    check('9. stale D did not overwrite E', targetFor(w, 1) === E, w.monitor.educationalRestoreTargets.get(1));
+    check('9. STALE_RESULT reported for D', w.reported.some((e) => e.event === 'STALE_RESULT' && e.video_id === D));
 }
 
-async function test_rapidAlternation() {
+// 10. Closing Tab 1 removes only Tab 1's target
+async function test_tabCloseRemovesOnlyItsTarget() {
     const store = createPersistentStore();
-    const w = await bootWorker(store, { [A]: 'EDUCATION_WORK', [B]: 'DISTRACTION', [D]: 'EDUCATION_WORK' });
-    // Educational A -> distraction B -> educational D -> distraction B again
+    const w = await bootWorker(store, { [A]: 'EDUCATION_WORK', [D]: 'EDUCATION_WORK' });
     await w.navigate(1, watch(A));
-    await w.navigate(1, watch(B));
-    await w.navigate(1, watch(D));
-    await w.navigate(1, watch(B));
-    check('8. final target is D', w.monitor.educationalRestoreTarget?.videoId === D);
-    check('8. redirects were A then D', w.calls.update.map((u) => u.url).join(',') === `${watch(A)},${watch(D)}`, w.calls.update);
-    check('8. every redirect went to an educational video', w.calls.update.every((u) => [watch(A), watch(D)].includes(u.url)), w.calls.update);
-}
+    await w.navigate(2, watch(D));
+    await w.monitor.educationalTargetsWriteChain;
 
-async function test_multiTabScope() {
-    const store = createPersistentStore();
-    const w = await bootWorker(store, { [A]: 'EDUCATION_WORK', [B]: 'DISTRACTION' });
-    await w.navigate(1, watch(A));
-    // Distraction opened in a DIFFERENT tab still restores to the global educational target.
-    await w.navigate(2, watch(B));
-    check('9. distraction in other tab redirects to global educational A', w.calls.update.length === 1 &&
-        w.calls.update[0].id === 2 && w.calls.update[0].url === watch(A), w.calls.update);
-}
-
-async function test_tabClosedDuringClassification() {
-    const store = createPersistentStore();
-    const w = await bootWorker(store, { [A]: 'EDUCATION_WORK', [B]: 'DISTRACTION', [C]: 'DISTRACTION' });
-    await w.navigate(1, watch(A));
-
-    // Tab 1 closes while B is being classified for it.
-    w.tabs.set(1, { id: 1, url: watch(B) });
-    const pending = w.monitor.handleLayer2YouTube(w.tabs.get(1));
-    w.tabs.delete(1);
     w.listeners.onRemoved.forEach((fn) => fn(1, { isWindowClosing: false, windowId: 1 }));
-    await pending;
+    await w.monitor.educationalTargetsWriteChain;
 
-    check('10. no redirect attempted for closed tab', w.calls.update.length === 0, w.calls.update);
-    check('10. tab close handled safely (no throw)', true);
-    check('10. processingTabs not stuck for closed tab', !w.monitor.processingTabs.has(1));
-
-    // Distraction in a live tab still works afterwards.
-    await w.navigate(2, watch(C));
-    check('10. later distraction in live tab still redirects to A', w.calls.update.length === 1 && w.calls.update[0].url === watch(A), w.calls.update);
+    check('10. tab 1 target removed', targetFor(w, 1) === undefined);
+    check('10. tab 2 target kept', targetFor(w, 2) === D);
+    check('10. storage reflects removal', !('1' in stored(store)) && stored(store)['2']?.videoId === D, store.data[STORE_KEY]);
 }
 
-async function test_redirectGeneratedNavigationIsSafe() {
+// 11. Restart restores targets for multiple tabs
+async function test_restartRestoresMultiple() {
+    const store = createPersistentStore();
+    const w1 = await bootWorker(store, { [A]: 'EDUCATION_WORK', [D]: 'EDUCATION_WORK' });
+    await w1.navigate(1, watch(A));
+    await w1.navigate(2, watch(D));
+    await w1.monitor.educationalTargetsWriteChain;
+    check('11. both persisted', stored(store)['1']?.videoId === A && stored(store)['2']?.videoId === D, store.data[STORE_KEY]);
+
+    // Service-worker termination.
+    const w2 = await bootWorker(store, { [B]: 'DISTRACTION', [C]: 'DISTRACTION' });
+    check('11. after restart tab 1 -> A', targetFor(w2, 1) === A);
+    check('11. after restart tab 2 -> D', targetFor(w2, 2) === D);
+
+    await w2.navigate(2, watch(C));
+    check('11. post-restart redirect uses tab 2 own target', lastUpdate(w2).url === watch(D), w2.calls.update);
+    await w2.navigate(1, watch(B));
+    check('11. post-restart redirect uses tab 1 own target', lastUpdate(w2).url === watch(A), w2.calls.update);
+}
+
+// 12. A new tab does not inherit another tab's target
+async function test_newTabDoesNotInherit() {
+    const store = createPersistentStore();
+    const w = await bootWorker(store, { [A]: 'EDUCATION_WORK', [F]: 'DISTRACTION' });
+    await w.navigate(1, watch(A));
+    await w.navigate(5, watch(F));
+    check('12. new tab does not inherit target', targetFor(w, 5) === undefined);
+    check('12. new tab falls back to homepage', lastUpdate(w).url === HOMEPAGE && lastUpdate(w).id === 5, w.calls.update);
+    check('12. original tab keeps its target', targetFor(w, 1) === A);
+}
+
+// 13. Concurrent educational classifications in different tabs
+async function test_concurrentDifferentTabs() {
+    const store = createPersistentStore();
+    let releaseSlow;
+    const delay = (videoId) => (videoId === A ? new Promise((r) => { releaseSlow = r; }) : Promise.resolve());
+    const w = await bootWorker(store, { [A]: 'EDUCATION_WORK', [D]: 'EDUCATION_WORK' }, { classifierDelay: delay });
+
+    w.tabs.set(1, { id: 1, url: watch(A) });
+    const pendingA = w.monitor.handleLayer2YouTube(w.tabs.get(1)); // slow
+    await w.navigate(2, watch(D));                                   // fast, completes first
+    releaseSlow();
+    await pendingA;
+    await w.monitor.educationalTargetsWriteChain;
+
+    check('13. both tabs have correct in-memory targets', targetFor(w, 1) === A && targetFor(w, 2) === D);
+    check('13. storage has both, no lost update',
+        stored(store)['1']?.videoId === A && stored(store)['2']?.videoId === D, store.data[STORE_KEY]);
+}
+
+// 14. Storage write failure is diagnosed and does not break in-memory enforcement
+async function test_storageFailure() {
+    const store = createPersistentStore();
+    const w = await bootWorker(store, { [A]: 'EDUCATION_WORK', [B]: 'DISTRACTION' });
+    store.failWrites = true;
+
+    await w.navigate(1, watch(A));
+    const persistedOk = await w.monitor.persistEducationalTargets();
+    check('14. persist reports failure (does not claim success)', persistedOk === false);
+    check('14. failure reported via diagnostics', w.reported.some((e) => e.reason === 'RESTORE_TARGET_PERSIST_FAILED'), w.reported);
+    check('14. in-memory target still set', targetFor(w, 1) === A);
+    check('14. nothing written to storage', !(STORE_KEY in store.data), store.data);
+    check('14. resync flag raised', w.monitor.educationalTargetsNeedsResync === true);
+
+    // Enforcement must still work entirely from memory.
+    await w.navigate(1, watch(B));
+    check('14. enforcement still redirects to A despite storage failure', lastUpdate(w).url === watch(A), w.calls.update);
+
+    // Recover: next successful write re-syncs the full map.
+    store.failWrites = false;
+    const recovered = await w.monitor.persistEducationalTargets();
+    check('14. recovery write succeeds', recovered === true);
+    check('14. recovered storage matches memory', stored(store)['1']?.videoId === A, store.data[STORE_KEY]);
+    check('14. resync flag cleared', w.monitor.educationalTargetsNeedsResync === false);
+}
+
+// 15. Redirect-generated events do not create redirect loops
+async function test_noRedirectLoop() {
     const store = createPersistentStore();
     const w = await bootWorker(store, { [A]: 'EDUCATION_WORK', [B]: 'DISTRACTION' });
     await w.navigate(1, watch(A));
     await w.navigate(1, watch(B));
-    const updatesAfterFirst = w.calls.update.length;
+    const before = w.calls.update.length;
 
-    // Simulate the onUpdated events Chrome emits for the redirect we just performed.
-    const redirectedTab = { id: 1, url: watch(A) };
-    w.tabs.set(1, redirectedTab);
-    await w.monitor.handleTabChange(redirectedTab); // changeInfo.url
-    await w.monitor.handleTabChange(redirectedTab); // changeInfo.status === 'complete'
+    // Chrome emits onUpdated for the redirect we performed.
+    const redirected = { id: 1, url: watch(A) };
+    w.tabs.set(1, redirected);
+    await w.monitor.handleTabChange(redirected); // changeInfo.url
+    await w.monitor.handleTabChange(redirected); // changeInfo.status === 'complete'
 
-    check('9b. redirect-generated navigation did not cause another redirect', w.calls.update.length === updatesAfterFirst, w.calls.update);
-    check('9b. target still A after redirect navigation', w.monitor.educationalRestoreTarget?.videoId === A);
+    check('15. no extra redirect from redirect-generated navigation', w.calls.update.length === before, w.calls.update);
+    check('15. target still A', targetFor(w, 1) === A);
 }
 
-async function test_noTargetNeverSelectsOtherSources() {
+// Extra: the homepage fallback must never come from generic browsing state
+async function test_noGenericFallbackSources() {
     const store = createPersistentStore();
     const w = await bootWorker(store, { [B]: 'DISTRACTION' });
-
-    // Populate the legacy fallback state that must NOT drive Layer 2 anymore.
-    await w.navigate(1, 'https://www.youtube.com/');                         // previousUserActivity (homepage)
-    await w.navigate(1, 'https://www.youtube.com/results?search_query=cats'); // search page
-    await w.navigate(1, 'https://github.com/some/repo');                     // previousAllowedPage (allowed domain)
-    await w.navigate(1, 'https://www.youtube.com/watch?v=' + B);             // distraction
-
-    check('11. no redirect to homepage/search/github/newtab',
-        w.calls.update.length === 0, w.calls.update);
-    check('11. skipped with NO_EDUCATIONAL_YOUTUBE_TARGET',
-        w.reported.find((e) => e.event === 'ENFORCEMENT_SKIPPED')?.reason === 'NO_EDUCATIONAL_YOUTUBE_TARGET');
-}
-
-async function test_tamperedStorageRejected() {
-    const store = createPersistentStore();
-    store.data.layer2EducationalRestoreTarget = { videoId: 'x', url: 'chrome://newtab/', updatedAt: Date.now() };
-    const w = await bootWorker(store, { [B]: 'DISTRACTION' });
-    check('12. invalid persisted target discarded', w.monitor.educationalRestoreTarget === null, w.monitor.educationalRestoreTarget);
-    check('12. invalid persisted target removed from storage', !('layer2EducationalRestoreTarget' in store.data), store.data);
-
+    await w.navigate(1, 'https://www.youtube.com/');
+    await w.navigate(1, 'https://www.youtube.com/results?search_query=cats');
+    await w.navigate(1, 'https://github.com/some/repo');
     await w.navigate(1, watch(B));
-    check('12. no redirect when stored target is invalid', w.calls.update.length === 0, w.calls.update);
+
+    check('16. generic activity never used as target', w.calls.update.length === 1 && w.calls.update[0].url === HOMEPAGE, w.calls.update);
 }
 
 async function main() {
-    console.log('Layer 2 educational restore target tests (REAL background_simple.js, mocked chrome API)\n');
+    console.log('Layer 2 per-tab restore target tests (REAL background_simple.js, mocked chrome API)\n');
     const suite = [
-        test_educationThenDistraction_sameTab,
-        test_restartBetweenEducationAndDistraction,
-        test_newerEducationWins,
-        test_distractionDoesNotOverwriteTarget,
-        test_freshTabNoTarget,
-        test_classificationErrorKeepsTarget,
-        test_staleEducationalResultDoesNotOverwrite,
-        test_rapidAlternation,
-        test_multiTabScope,
-        test_tabClosedDuringClassification,
-        test_redirectGeneratedNavigationIsSafe,
-        test_noTargetNeverSelectsOtherSources,
-        test_tamperedStorageRejected,
+        test_singleTabRedirect,
+        test_secondTabOwnTarget,
+        test_independentTargets,
+        test_noTargetFallsBackToHomepage,
+        test_invalidStoredTargetRemoved,
+        test_invalidTargetAtEnforcementCleared,
+        test_targetIsCurrentVideo,
+        test_distractionDoesNotOverwrite,
+        test_errorDoesNotOverwrite,
+        test_staleDoesNotOverwrite,
+        test_tabCloseRemovesOnlyItsTarget,
+        test_restartRestoresMultiple,
+        test_newTabDoesNotInherit,
+        test_concurrentDifferentTabs,
+        test_storageFailure,
+        test_noRedirectLoop,
+        test_noGenericFallbackSources,
     ];
     for (const t of suite) {
         try {
             await t();
         } catch (error) {
-            console.error(`[FAIL] ${t.name} threw:`, error && error.stack ? error.stack.split('\n')[0] : error);
+            console.error(`[FAIL] ${t.name} threw:`, error && error.stack ? error.stack.split('\n').slice(0, 3).join(' | ') : error);
             failed++;
         }
     }
