@@ -4,6 +4,9 @@ try {
     console.warn('[WorkSpace] importScripts(youtube_utils.js) failed or not in worker context:', e);
 }
 
+// Layer 2: chrome.storage.session key holding the educational YouTube restore target.
+const EDUCATIONAL_TARGET_KEY = 'layer2EducationalRestoreTarget';
+
 class WorkSpaceMonitor {
     constructor() {
         this.sessionActive = false;
@@ -21,11 +24,20 @@ class WorkSpaceMonitor {
         this.layer2State = new Map();
         // Layer 2: in-memory cache for YouTube video classifications keyed by videoId
         this.youtubeClassificationCache = new Map();
-        // Layer 2: previous allowed/educational page URL per tab (keyed by tabId)
-        // Tracks the most recent valid educational/allowed page before a distraction
+        // Layer 2: last successfully classified educational YouTube video.
+        // The single authoritative restore target for Layer 2 distraction enforcement.
+        // Value: { videoId, url, updatedAt } | null
+        // Persisted in chrome.storage.session so it survives service-worker suspension.
+        this.educationalRestoreTarget = null;
+        // Layer 2: resolves once the persisted restore target has been loaded.
+        // Enforcement awaits this first so the restore target is never read before
+        // it has been restored (see restoreEducationalTarget()).
+        this.educationalRestoreTargetReady = this.restoreEducationalTarget();
+        // Layer 2: previous allowed/educational page URL per tab (keyed by tabId).
+        // NOT used for Layer 2 restore decisions; retained for other existing features.
         this.previousAllowedPage = new Map();
-        // Layer 2: previous user activity per tab (keyed by tabId)
-        // Tracks the URL or video state the user was in before a distraction, for fallback redirect
+        // Layer 2: previous user activity per tab (keyed by tabId).
+        // NOT used for Layer 2 restore decisions; retained for other existing features.
         this.previousUserActivity = new Map();
         // Layer 2 -> Layer 3 handoff queue (Layer 3 not implemented yet)
         this.layer3Queue = [];
@@ -119,10 +131,129 @@ class WorkSpaceMonitor {
 
     init() {
         console.log('🚀 Tab Monitor initialized');
-        this.setupMessageListeners();
-        this.setupTabListeners();
-        this.startSession(); // Auto-start session
+        // Wire up listeners immediately so no Chrome event is missed, but only start
+        // processing navigations once the persisted Layer 2 restore target is loaded.
+        // This keeps the restore target from being read before it is restored.
+        this.educationalRestoreTargetReady
+            .then(() => {
+                this.setupMessageListeners();
+                this.setupTabListeners();
+                this.startSession(); // Auto-start session
+                console.log('🚀 Tab monitor listening (Layer 2 restore target loaded)');
+            })
+            .catch((error) => {
+                console.log('[Layer2] Restore target restore failed, continuing without it:', error && error.message);
+                this.setupMessageListeners();
+                this.setupTabListeners();
+                this.startSession(); // Auto-start session
+            });
     }
+
+    // ---- Layer 2: educational YouTube restore target ----
+
+    /**
+     * Validate a restore-target URL: must be a real YouTube video URL and must not
+     * be a non-video YouTube page (homepage, search results, channel, feed).
+     * Returns { videoId, url } or null.
+     */
+    parseEducationalTargetUrl(url) {
+        if (!url || typeof url !== 'string') return null;
+        try {
+            const parsed = new URL(url);
+            const protocol = parsed.protocol.toLowerCase();
+            // Only real web URLs — never internal pages such as chrome://newtab/
+            if (protocol !== 'https:' && protocol !== 'http:') return null;
+            const videoId = typeof extractYouTubeVideoId === 'function'
+                ? extractYouTubeVideoId(url)
+                : null;
+            if (!videoId) return null;
+            // Canonical form so the stored value is always a watch URL
+            return { videoId, url: `https://www.youtube.com/watch?v=${videoId}` };
+        } catch (error) {
+            return null;
+        }
+    }
+
+    /**
+     * Load the persisted educational restore target from chrome.storage.session.
+     * Missing/malformed/invalid data is discarded safely (target left null).
+     */
+    async restoreEducationalTarget() {
+        try {
+            if (!chrome.storage || !chrome.storage.session) {
+                console.log('[Layer2] chrome.storage.session unavailable — restore target not persisted');
+                return;
+            }
+            const stored = await chrome.storage.session.get([EDUCATIONAL_TARGET_KEY]);
+            const value = stored ? stored[EDUCATIONAL_TARGET_KEY] : null;
+            if (!value) return;
+
+            const validated = this.parseEducationalTargetUrl(value.url);
+            if (!validated) {
+                console.log('[Layer2] Stored restore target is invalid, discarding:', value.url);
+                this.reportLayer2Event({
+                    event: 'STALE_RESULT',
+                    url: typeof value.url === 'string' ? value.url : undefined,
+                    reason: 'INVALID_PERSISTED_TARGET'
+                });
+                try {
+                    await chrome.storage.session.remove([EDUCATIONAL_TARGET_KEY]);
+                } catch (removeError) {
+                    console.log('[Layer2] Failed to clear invalid restore target:', removeError.message);
+                }
+                return;
+            }
+
+            this.educationalRestoreTarget = {
+                videoId: validated.videoId,
+                url: validated.url,
+                updatedAt: typeof value.updatedAt === 'number' ? value.updatedAt : Date.now()
+            };
+            console.log(`[Layer2] Restore target restored from session: ${this.educationalRestoreTarget.url}`);
+            this.reportLayer2Event({
+                event: 'EDUCATION_STORED',
+                video_id: validated.videoId,
+                url: validated.url,
+                reason: 'RESTORED_FROM_SESSION'
+            });
+        } catch (error) {
+            console.log('[Layer2] Failed to restore educational target:', error && error.message);
+        }
+    }
+
+    /**
+     * Persist the restore target. Failure is non-fatal: the in-memory target
+     * remains authoritative for the current service-worker lifetime.
+     */
+    persistEducationalTarget(target) {
+        try {
+            if (!chrome.storage || !chrome.storage.session) return;
+            chrome.storage.session.set({ [EDUCATIONAL_TARGET_KEY]: target }).catch((error) => {
+                console.log('[Layer2] Failed to persist restore target:', error && error.message);
+            });
+        } catch (error) {
+            console.log('[Layer2] Failed to persist restore target:', error && error.message);
+        }
+    }
+
+    /**
+     * Record a successfully classified educational YouTube video as the restore target.
+     * Callers must already have validated the result is fresh (not stale).
+     */
+    storeEducationalTarget(videoId, url) {
+        const validated = this.parseEducationalTargetUrl(url);
+        if (!validated) {
+            console.log(`[Layer2] Refusing to store invalid educational target: ${url}`);
+            return false;
+        }
+        const target = { videoId: validated.videoId, url: validated.url, updatedAt: Date.now() };
+        this.educationalRestoreTarget = target;
+        this.persistEducationalTarget(target);
+        return true;
+    }
+
+    // ---- end educational YouTube restore target ----
+
 
     // ---- Layer 1: Deterministic Domain Detection (local, no AI, no backend) ----
 
@@ -310,6 +441,7 @@ class WorkSpaceMonitor {
         if (!tab || !tab.id || !tab.url) return;
         const tabId = tab.id;
         const url = tab.url;
+        console.log('[Layer2] Navigation detected');
 
         // 1. Extract video ID (Section 5, 6, 7)
         const videoId = typeof extractYouTubeVideoId === 'function'
@@ -317,36 +449,37 @@ class WorkSpaceMonitor {
             : null;
 
         if (!videoId) {
-            console.log('[WorkSpace][L2] YouTube page detected');
-            console.log('[WorkSpace][L2] No video ID');
-            console.log('[WorkSpace][L2] No Layer 2 classification');
+            console.log('[Layer2] YouTube page detected');
+            console.log('[Layer2] No video ID');
+            console.log('[Layer2] No Layer 2 classification');
             // Track YouTube homepage/search/channel as previous user activity
             this.previousUserActivity.set(tabId, { url: url, type: 'youtube_homepage', timestamp: Date.now() });
-            console.log(`[WorkSpace][L2] PREVIOUS_USER_ACTIVITY (homepage) updated for tab ${tabId}: ${url}`);
+            console.log(`[Layer2] PREVIOUS_USER_ACTIVITY (homepage) updated for tab ${tabId}: ${url}`);
             return;
         }
 
-        console.log('[WorkSpace][L2] YouTube video detected');
-        console.log(`[WorkSpace][L2] Video ID extracted: ${videoId}`);
+        console.log('[Layer2] YouTube video detected');
+        console.log(`[Layer2] Video ID: ${videoId}`);
 
         // Prevent duplicate concurrent classification for same tab & video ID
         const existingState = this.layer2State.get(tabId);
         if (existingState && existingState.videoId === videoId && existingState.analyzing) {
-            console.log(`[WorkSpace][L2] Video ${videoId} already being classified for tab ${tabId}, skipping duplicate`);
+            console.log(`[Layer2] Video ${videoId} already being classified for tab ${tabId}, skipping duplicate`);
             return;
         }
 
         // Record analysis state for race condition handling (Section 22)
         this.layer2State.set(tabId, { videoId, url, analyzing: true, timestamp: Date.now() });
 
+        console.log('[Layer2] Classification started');
         try {
             // Check cache first (Section 23)
             let result;
             if (this.youtubeClassificationCache.has(videoId)) {
                 result = this.youtubeClassificationCache.get(videoId);
-                console.log(`[WorkSpace][L2] Cache hit for video ${videoId}: ${result.classification}`);
+                console.log(`[Layer2] Cache hit for video ${videoId}: ${result.classification}`);
             } else {
-                console.log('[WorkSpace][L2] Sending video ID to classifier');
+                console.log('[Layer2] Sending video ID to classifier');
                 result = await this.classifyYouTubeWithBackend(videoId);
                 if (result && result.classification !== 'ERROR') {
                     this.youtubeClassificationCache.set(videoId, result);
@@ -359,12 +492,26 @@ class WorkSpaceMonitor {
             try {
                 activeTab = await chrome.tabs.get(tabId);
             } catch (err) {
-                console.log(`[WorkSpace][L2] Tab ${tabId} no longer exists, discarding result`);
+                console.log('[Layer2] Stale classification ignored');
+                this.reportLayer2Event({
+                    event: 'STALE_RESULT',
+                    video_id: videoId,
+                    url,
+                    tab_id: tabId,
+                    reason: `TAB_UNAVAILABLE: ${err.message}`
+                });
                 return;
             }
 
             if (!activeTab || !activeTab.url) {
-                console.log(`[WorkSpace][L2] Tab ${tabId} has no URL, discarding result`);
+                console.log('[Layer2] Stale classification ignored');
+                this.reportLayer2Event({
+                    event: 'STALE_RESULT',
+                    video_id: videoId,
+                    url,
+                    tab_id: tabId,
+                    reason: 'TAB_URL_UNAVAILABLE'
+                });
                 return;
             }
 
@@ -373,32 +520,64 @@ class WorkSpaceMonitor {
                 : null;
 
             if (currentVideoId !== videoId) {
-                console.log(`[WorkSpace][L2] Tab ${tabId} navigated to different video (${currentVideoId || 'non-video'}) while classifying ${videoId}, discarding stale result`);
+                console.log('[Layer2] Stale classification ignored');
+                this.reportLayer2Event({
+                    event: 'STALE_RESULT',
+                    video_id: videoId,
+                    url,
+                    tab_id: tabId,
+                    reason: `NAVIGATED_TO:${activeTab.url}`
+                });
                 return;
             }
 
             // Category Mapping & Enforcement (Section 12, 13, 14, 20)
             if (result.classification === 'EDUCATION_WORK') {
-                console.log('[WorkSpace][L2] CLASSIFICATION → EDUCATION_WORK');
-                console.log('[WorkSpace][L2] ACTION → ALLOW');
-                // Track this educational YouTube video as a valid previous allowed page
-                this.previousAllowedPage.set(tabId, activeTab.url);
-                // Also track as previous user activity for Layer 2 fallback redirect
-                this.previousUserActivity.set(tabId, { url: activeTab.url, type: 'youtube_education', timestamp: Date.now() });
-                console.log(`[WorkSpace][L2] PREVIOUS_ALLOWED_PAGE updated for tab ${tabId}: ${activeTab.url}`);
+                console.log('[Layer2] Classification result: EDUCATION_WORK');
+                console.log('[Layer2] Enforcement action: ALLOW');
+                // Record this educational video as the authoritative Layer 2 restore target.
+                // Reached only after the freshness checks above (tab exists + same video).
+                if (this.storeEducationalTarget(videoId, activeTab.url)) {
+                    console.log(`[Layer2] Educational restore target updated: ${this.educationalRestoreTarget.url}`);
+                    this.reportLayer2Event({
+                        event: 'EDUCATION_STORED',
+                        video_id: videoId,
+                        url: this.educationalRestoreTarget.url,
+                        tab_id: tabId
+                    });
+                }
             } else if (result.classification === 'DISTRACTION') {
-                console.log('[WorkSpace][L2] CLASSIFICATION → DISTRACTION');
-                console.log(`[WorkSpace][L2] PREVIOUS_ALLOWED_PAGE → ${this.previousAllowedPage.get(tabId) || 'none'}`);
-                console.log(`[WorkSpace][L2] REDIRECTING → ${activeTab.url}`);
+                console.log('[Layer2] Classification result: DISTRACTION');
+                console.log(`[Layer2] Educational restore target: ${this.educationalRestoreTarget ? this.educationalRestoreTarget.url : 'none'}`);
+                console.log('[Layer2] Enforcement action: REDIRECT');
+                this.reportLayer2Event({
+                    event: 'DISTRACTION_DETECTED',
+                    video_id: videoId,
+                    url: activeTab.url,
+                    tab_id: tabId
+                });
                 await this.enforceLayer2Block(activeTab);
-                console.log('[WorkSpace][L2] ENFORCEMENT_COMPLETE');
             } else {
                 // Fail-open policy on technical/API error (Section 19)
-                console.log(`[WorkSpace][L2] Classifier returned ${result.classification} (${result.error || 'unknown error'})`);
-                console.log('[WorkSpace][L2] Decision: ALLOW (fail-open error policy)');
+                console.log(`[Layer2] Classification error: backend returned ${result.classification} (${result.error || 'unknown error'})`);
+                console.log('[Layer2] Decision: ALLOW (fail-open error policy)');
+                this.reportLayer2Event({
+                    event: 'CLASSIFICATION_ERROR',
+                    video_id: videoId,
+                    url: activeTab.url,
+                    tab_id: tabId,
+                    error: result.error || `Backend returned ${result.classification}`
+                });
             }
         } catch (error) {
-            console.log('[WorkSpace][L2] Unexpected error during YouTube classification:', error.message);
+            console.log(`[Layer2] Classification error: ${error.message}`);
+            this.reportLayer2Event({
+                event: 'CLASSIFICATION_ERROR',
+                video_id: videoId,
+                url,
+                tab_id: tabId,
+                error: error.message
+            });
         } finally {
             const finalState = this.layer2State.get(tabId);
             if (finalState && finalState.videoId === videoId) {
@@ -432,7 +611,7 @@ class WorkSpaceMonitor {
                 error: data.error || null
             };
         } catch (err) {
-            console.log('[WorkSpace][L2] Backend classification call failed:', err.message);
+            console.log('[Layer2] Backend classification call failed:', err.message);
             return {
                 classification: 'ERROR',
                 videoId: videoId,
@@ -444,64 +623,109 @@ class WorkSpaceMonitor {
 
     /**
      * Layer 2 enforcement for DISTRACTION YouTube video.
-     * Redirects the current tab to the most recent valid educational/allowed page.
+     * Redirects the current tab to the last successfully classified educational
+     * YouTube video. That video is the ONLY restore source for Layer 2.
      * Shows a WorkSpace distraction notification.
      * Does NOT remove the tab.
      */
     async enforceLayer2Block(tab) {
         if (!tab || !tab.id) return;
         if (this.processingTabs.has(tab.id)) {
-            console.log(`[WorkSpace][L2] Tab ${tab.id} already being processed, skipping`);
+            console.log('[Layer2] Redirect already in progress');
             return;
         }
         this.processingTabs.add(tab.id);
 
-        if (!this.blockedSitesList.includes('youtube.com')) {
-            this.blockedSitesList.push('youtube.com');
-        }
-        this.blockedCount++;
-        this.lastBlockAt = Date.now();
-
-        this.updateActionBadge();
-
-        // Get the previous allowed page for this tab
-        const previousAllowedUrl = this.previousAllowedPage.get(tab.id);
-        
-        let redirectTarget;
-        if (previousAllowedUrl) {
-            redirectTarget = previousAllowedUrl;
-            console.log(`[WorkSpace][L2] REDIRECT_TARGET → ${redirectTarget}`);
-        } else {
-            // No previous allowed page — fall back to previous user activity (e.g. YouTube homepage/search)
-            const previousActivity = this.previousUserActivity.get(tab.id);
-            if (previousActivity && previousActivity.url) {
-                redirectTarget = previousActivity.url;
-                console.log(`[WorkSpace][L2] NO_PREVIOUS_ALLOWED_PAGE → using PREVIOUS_USER_ACTIVITY`);
-                console.log(`[WorkSpace][L2] REDIRECT_TARGET → ${redirectTarget}`);
-            } else {
-                // No previous activity at all - use fallback
-                redirectTarget = 'chrome://newtab/';
-                console.log(`[WorkSpace][L2] NO_PREVIOUS_ALLOWED_PAGE`);
-                console.log(`[WorkSpace][L2] FALLBACK → ${redirectTarget}`);
-            }
-        }
-
-        // Show Layer 2 distraction notification (custom message)
-        this.showLayer2DistractionNotification();
-
-        // Redirect the current tab to the previous allowed page (or fallback)
         try {
-            console.log(`[WorkSpace][L2] Redirecting tab ${tab.id} from ${tab.url} to ${redirectTarget}`);
-            await chrome.tabs.update(tab.id, { url: redirectTarget });
-            console.log(`[WorkSpace][L2] Tab ${tab.id} redirected successfully`);
-        } catch (redirectError) {
-            console.log(`[WorkSpace][L2] Tab ${tab.id} redirect failed: ${redirectError.message}`);
-            // If redirect fails, fall back to removing the tab as last resort
+            // Never read the restore target before the persisted one has been loaded.
+            await this.educationalRestoreTargetReady;
+
+            if (!this.blockedSitesList.includes('youtube.com')) {
+                this.blockedSitesList.push('youtube.com');
+            }
+            this.blockedCount++;
+            this.lastBlockAt = Date.now();
+
+            this.updateActionBadge();
+
+            const distractionUrl = tab.url;
+            const distractionVideoId = typeof extractYouTubeVideoId === 'function'
+                ? extractYouTubeVideoId(distractionUrl)
+                : undefined;
+
+            // The only restore source for Layer 2.
+            const restoreTarget = this.educationalRestoreTarget;
+            const validated = restoreTarget ? this.parseEducationalTargetUrl(restoreTarget.url) : null;
+
+            // Explicit reason for every way the target can be unavailable.
+            let unavailableReason = null;
+            if (!restoreTarget) {
+                unavailableReason = 'NO_EDUCATIONAL_YOUTUBE_TARGET';
+            } else if (!validated) {
+                unavailableReason = 'INVALID_EDUCATIONAL_TARGET';
+            } else if (validated.videoId === distractionVideoId) {
+                unavailableReason = 'TARGET_IS_CURRENT_VIDEO';
+            }
+
+            if (unavailableReason) {
+                console.log(`[Layer2] No usable educational restore target for tab ${tab.id} (${unavailableReason}) — skipping enforcement`);
+                this.reportLayer2Event({
+                    event: 'ENFORCEMENT_SKIPPED',
+                    video_id: distractionVideoId,
+                    url: distractionUrl,
+                    tab_id: tab.id,
+                    reason: unavailableReason
+                });
+                return;
+            }
+
+            // Canonical educational watch URL — the only Layer 2 redirect destination.
+            const redirectTarget = validated.url;
+            console.log(`[Layer2] Redirect target: ${redirectTarget}`);
+
+            // Show Layer 2 distraction notification (custom message)
+            this.showLayer2DistractionNotification();
+
+            this.reportLayer2Event({
+                event: 'ENFORCEMENT',
+                action: 'REDIRECT',
+                video_id: distractionVideoId,
+                from_url: distractionUrl,
+                target_url: redirectTarget,
+                tab_id: tab.id
+            });
+
             try {
-                await chrome.tabs.remove(tab.id);
-                console.log(`[WorkSpace][L2] Tab ${tab.id} removed as fallback`);
-            } catch (removeError) {
-                console.log(`[WorkSpace][L2] Tab ${tab.id} removal also failed: ${removeError.message}`);
+                console.log(`[Layer2] Redirecting tab ${tab.id} from ${tab.url} to ${redirectTarget}`);
+                await chrome.tabs.update(tab.id, { url: redirectTarget });
+                console.log('[Layer2] Redirect completed');
+                // Report success ONLY after chrome.tabs.update() resolved
+                this.reportLayer2Event({
+                    event: 'ENFORCEMENT_SUCCESS',
+                    action: 'REDIRECT',
+                    video_id: distractionVideoId,
+                    from_url: distractionUrl,
+                    target_url: redirectTarget,
+                    tab_id: tab.id
+                });
+            } catch (redirectError) {
+                console.log(`[Layer2] Redirect failed: ${redirectError.message}`);
+                this.reportLayer2Event({
+                    event: 'ENFORCEMENT_FAILED',
+                    action: 'REDIRECT',
+                    video_id: distractionVideoId,
+                    from_url: distractionUrl,
+                    target_url: redirectTarget,
+                    tab_id: tab.id,
+                    reason: redirectError.message
+                });
+                // If redirect fails, fall back to removing the tab as last resort
+                try {
+                    await chrome.tabs.remove(tab.id);
+                    console.log('[Layer2] Tab removed as fallback');
+                } catch (removeError) {
+                    console.log(`[Layer2] Tab removal also failed: ${removeError.message}`);
+                }
             }
         } finally {
             this.processingTabs.delete(tab.id);
@@ -514,7 +738,7 @@ class WorkSpaceMonitor {
      */
     showLayer2DistractionNotification() {
         try {
-            console.log('[WorkSpace][L2] Showing distraction notification');
+            console.log('[Layer2] Showing distraction notification');
             const iconUrl = chrome.runtime.getURL('icons/icon48.png');
             const notificationId = 'workspace-l2-distraction-' + Date.now();
 
@@ -529,18 +753,66 @@ class WorkSpaceMonitor {
                 },
                 (id) => {
                     if (chrome.runtime.lastError) {
-                        console.log('[WorkSpace][L2] Notification failed:', chrome.runtime.lastError.message);
+                        console.log('[Layer2] Notification failed:', chrome.runtime.lastError.message);
                     } else {
-                        console.log('[WorkSpace][L2] Distraction notification shown:', id);
+                        console.log('[Layer2] Distraction notification shown:', id);
                     }
                 }
             );
         } catch (notificationError) {
-            console.log('[WorkSpace][L2] Notification exception:', notificationError.message);
+            console.log('[Layer2] Notification exception:', notificationError.message);
         }
     }
 
     // ---- end Layer 2 ----
+
+    // ---- Layer 2 diagnostic event reporting (terminal visibility only) ----
+
+    /**
+     * Report a Layer 2 diagnostic event to the backend terminal.
+     *
+     * Fire-and-forget by design:
+     *   - Never awaited by enforcement paths (chrome.tabs.update() is never blocked)
+     *   - Short timeout so a hung backend cannot accumulate requests
+     *   - Never throws: all failures are swallowed after a local console note
+     *   - Backend is NEVER the source of truth and NEVER decides anything
+     *
+     * @param {Object} event - e.g. { event: 'ENFORCEMENT_SUCCESS', video_id, from_url, target_url, tab_id }
+     */
+    reportLayer2Event(event) {
+        try {
+            if (!event || !event.event) return;
+            const payload = {};
+            // Only forward fields that actually exist in the runtime
+            for (const key of ['event', 'video_id', 'url', 'from_url', 'target_url', 'tab_id', 'action', 'reason', 'error']) {
+                if (event[key] !== undefined && event[key] !== null && event[key] !== '') {
+                    payload[key] = event[key];
+                }
+            }
+            payload.timestamp = event.timestamp || Date.now();
+
+            const controller = typeof AbortController === 'function' ? new AbortController() : null;
+            const timeoutId = controller ? setTimeout(() => controller.abort(), 1500) : null;
+
+            fetch('http://localhost:8000/debug/layer2/event', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+                keepalive: true,
+                signal: controller ? controller.signal : undefined
+            }).then((response) => {
+                if (!response.ok) {
+                    console.log(`[Layer2] Event report rejected (${payload.event}): HTTP ${response.status}`);
+                }
+            }).catch((err) => {
+                console.log(`[Layer2] Event report failed (${payload.event}, non-blocking): ${err && err.message ? err.message : err}`);
+            }).finally(() => {
+                if (timeoutId) clearTimeout(timeoutId);
+            });
+        } catch (err) {
+            console.log(`[Layer2] Event report skipped (non-blocking): ${err && err.message ? err.message : err}`);
+        }
+    }
 
     setupMessageListeners() {
         chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -903,8 +1175,9 @@ class WorkSpaceMonitor {
             this.blockedCount++;
             this.lastBlockAt = Date.now();
             
-            // METHOD 1: Redirect to the previous allowed/educational page (same as Layer 2).
-            // No blocked.html interstitial — a distraction is handled by redirect or removal.
+            // METHOD 1: Redirect to the previous allowed/educational page.
+            // NOTE: this older blockTab() path is not used by Layer 2 enforcement
+            // (see enforceLayer2Block), which restores only the educational target.
             try {
                 const previousAllowedUrl = this.previousAllowedPage.get(tab.id);
                 

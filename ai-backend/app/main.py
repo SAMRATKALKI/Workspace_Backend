@@ -48,7 +48,8 @@ from app.api.routes import (
     analyze_youtube,
     intelligent_assistant,
     session,
-    metrics
+    metrics,
+    debug_layer2,
 )
 
 # Configure logging
@@ -163,6 +164,9 @@ def setup_routes():
     
     # Session management routes
     app.include_router(session.router)
+
+    # Layer 2 diagnostic event logging (terminal visibility only — no decisions)
+    app.include_router(debug_layer2.router)
     
     # Metrics routes (only if enabled)
     if get_settings().enable_metrics:
