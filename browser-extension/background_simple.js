@@ -48,6 +48,12 @@ class WorkSpaceMonitor {
         // Layer 2: previous user activity per tab (keyed by tabId).
         // NOT used for Layer 2 restore decisions; retained for other existing features.
         this.previousUserActivity = new Map();
+        // Layer 2: did the user navigate to the YouTube HOMEPAGE in this tab, and has
+        // not navigated to any other tracked page since? Map<tabId, { url, updatedAt }>
+        // When set, a distraction restores to the YouTube homepage instead of the tab's
+        // educational target (the user chose to browse from the homepage).
+        // Session-lived, in memory only — no persistence.
+        this.youtubeHomepageContext = new Map();
         // Layer 2 -> Layer 3 handoff queue (Layer 3 not implemented yet)
         this.layer3Queue = [];
         
@@ -324,6 +330,57 @@ class WorkSpaceMonitor {
         this.persistEducationalTargets();
     }
 
+    /**
+     * Is this URL the canonical YouTube homepage?
+     * Accepts https://www.youtube.com/, http://youtube.com/, https://m.youtube.com/#/ etc.
+     * Rejects every other YouTube page (search, channel, playlist, watch, shorts, feed).
+     */
+    isYouTubeHomepageUrl(url) {
+        if (!url || typeof url !== 'string') return false;
+        try {
+            const parsed = new URL(url);
+            const hostname = parsed.hostname.toLowerCase();
+            const isYouTubeHost = hostname === 'youtube.com'
+                || hostname.endsWith('.youtube.com')
+                || hostname === 'youtu.be'
+                || hostname.endsWith('.youtu.be');
+            if (!isYouTubeHost) return false;
+            // Normalise path: "//" and "/" are the same page
+            const pathname = parsed.pathname.replace(/^\/+|\/+$/g, '');
+            if (pathname !== '') return false;
+            // A video id anywhere means this is not a bare homepage
+            if (typeof extractYouTubeVideoId === 'function' && extractYouTubeVideoId(url)) return false;
+            // youtube.com/?search_query=... style entry points are search, not homepage
+            if (parsed.searchParams.has('search_query')) return false;
+            return true;
+        } catch (error) {
+            return false;
+        }
+    }
+
+    /**
+     * Update this tab's Layer 2 navigation context from the URL it just navigated to.
+     * - YouTube homepage            → homepage context SET
+     * - any other YouTube page      → homepage context CLEARED
+     * - non-YouTube page            → homepage context CLEARED
+     * Unknown yet (onCreated fires before the URL is set) → unchanged.
+     */
+    updateYouTubeHomepageContext(tabId, url) {
+        if (!tabId || !url || typeof url !== 'string') return;
+        if (url.startsWith('chrome://') || url.startsWith('chrome-extension://')
+            || url.startsWith('edge://') || url.startsWith('about:') || url.startsWith('moz-extension://')) {
+            return;
+        }
+        if (this.isYouTubeHomepageUrl(url)) {
+            if (!this.youtubeHomepageContext.has(tabId)) {
+                console.log(`[Layer2] Homepage context set for tab ${tabId}: ${url}`);
+            }
+            this.youtubeHomepageContext.set(tabId, { url, updatedAt: Date.now() });
+        } else if (this.youtubeHomepageContext.delete(tabId)) {
+            console.log(`[Layer2] Homepage context cleared for tab ${tabId} → ${url}`);
+        }
+    }
+
     // ---- end educational YouTube restore targets ----
 
 
@@ -527,6 +584,9 @@ class WorkSpaceMonitor {
             // Track YouTube homepage/search/channel as previous user activity
             this.previousUserActivity.set(tabId, { url: url, type: 'youtube_homepage', timestamp: Date.now() });
             console.log(`[Layer2] PREVIOUS_USER_ACTIVITY (homepage) updated for tab ${tabId}: ${url}`);
+            // Refresh homepage context: only a real homepage sets it; search/channel/
+            // playlist/feed pages clear it.
+            this.updateYouTubeHomepageContext(tabId, url);
             return;
         }
 
@@ -545,6 +605,15 @@ class WorkSpaceMonitor {
 
         console.log('[Layer2] Classification started');
         try {
+            // A YouTube video page is never the homepage — clicking a video from the
+            // homepage keeps the homepage context set (so the user is sent back there).
+            // Carry the navigation context the user actually arrived with into this
+            // classification, so a later result is judged against the latest navigation
+            // even if more navigation happens while the backend is thinking.
+            const arrivedWithHomepageContext = this.youtubeHomepageContext.has(tabId);
+
+            this.updateYouTubeHomepageContext(tabId, url);
+
             // Check cache first (Section 23)
             let result;
             if (this.youtubeClassificationCache.has(videoId)) {
@@ -630,7 +699,7 @@ class WorkSpaceMonitor {
                     url: activeTab.url,
                     tab_id: tabId
                 });
-                await this.enforceLayer2Block(activeTab);
+                await this.enforceLayer2Block(activeTab, arrivedWithHomepageContext);
             } else {
                 // Fail-open policy on technical/API error (Section 19)
                 console.log(`[Layer2] Classification error: backend returned ${result.classification} (${result.error || 'unknown error'})`);
@@ -702,7 +771,7 @@ class WorkSpaceMonitor {
      * Shows a WorkSpace distraction notification.
      * Does NOT remove the tab.
      */
-    async enforceLayer2Block(tab) {
+    async enforceLayer2Block(tab, arrivedWithHomepageContext) {
         if (!tab || !tab.id) return;
         if (this.processingTabs.has(tab.id)) {
             console.log('[Layer2] Redirect already in progress');
@@ -731,11 +800,19 @@ class WorkSpaceMonitor {
             const restoreTarget = this.educationalRestoreTargets.get(tab.id);
             const validated = restoreTarget ? this.parseEducationalTargetUrl(restoreTarget.url) : null;
 
-            // Decide the destination. Anything unusable falls back to the YouTube
-            // homepage — never chrome://newtab/, search results, or generic history.
+            // Destination priority:
+            //   1. Recognised YouTube homepage context — the context the user arrived
+            //      with for this navigation, falling back to the tab's current context
+            //   2. This tab's valid educational target
+            //   3. YouTube homepage (no valid target / invalid / target == distraction)
+            const homepageContext = arrivedWithHomepageContext || this.youtubeHomepageContext.has(tab.id);
+
             let redirectTarget;
             let fallbackReason = null;
-            if (!restoreTarget) {
+            if (homepageContext) {
+                redirectTarget = LAYER2_FALLBACK_URL;
+                console.log(`[Layer2] Homepage context active for tab ${tab.id} → restoring to ${redirectTarget} (educational target ignored)`);
+            } else if (!restoreTarget) {
                 fallbackReason = 'NO_EDUCATIONAL_YOUTUBE_TARGET';
             } else if (!validated) {
                 fallbackReason = 'INVALID_EDUCATIONAL_TARGET';
@@ -1010,6 +1087,7 @@ class WorkSpaceMonitor {
             this.layer2State.delete(tabId);
             this.previousAllowedPage.delete(tabId);
             this.previousUserActivity.delete(tabId);
+            this.youtubeHomepageContext.delete(tabId);
             this.clearEducationalTarget(tabId, 'TAB_CLOSED');
             this.processingTabs.delete(tabId);
             console.log(`🗑️ Tab ${tabId} removed — Layer 2 state cleaned up`);
@@ -1041,6 +1119,9 @@ class WorkSpaceMonitor {
 
         if (classification.category === 'ALLOWED_DOMAIN') {
             console.log(`[WorkSpace][L1] ALLOWED_DOMAIN - allowing: ${classification.hostname}`);
+            // Leaving YouTube for another page means the user is no longer browsing
+            // from the YouTube homepage.
+            this.updateYouTubeHomepageContext(tab.id, tab.url);
             // Track this as a valid previous allowed page for this tab
             this.previousAllowedPage.set(tab.id, tab.url);
             // Track previous user activity for Layer 2 fallback redirect
@@ -1058,6 +1139,8 @@ class WorkSpaceMonitor {
         // Everything else (MIXED_CONTENT_DOMAIN or UNKNOWN_DOMAIN not handled by YouTube)
         // Layer 2 is ONLY for YouTube! Non-YouTube content goes to future Layer 3 (Screen Analysis).
         console.log(`[WorkSpace][L1] ${classification.category} (${classification.hostname}) - non-YouTube, awaiting Layer 3 (allowing for now)`);
+        // Non-YouTube page: no longer browsing from the YouTube homepage.
+        this.updateYouTubeHomepageContext(tab.id, tab.url);
         // Track non-YouTube allowed pages as previous allowed pages
         this.previousAllowedPage.set(tab.id, tab.url);
         this.previousUserActivity.set(tab.id, { url: tab.url, type: 'non_youtube', timestamp: Date.now() });

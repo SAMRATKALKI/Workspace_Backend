@@ -312,8 +312,191 @@ async function test_noGenericFallbackSources() {
     check('16. generic activity never used as target', w.calls.update.length === 1 && w.calls.update[0].url === HOMEPAGE, w.calls.update);
 }
 
+// Extra: homepage-context rules
+
+// 17. Educational A -> YouTube homepage -> distracting B -> redirect to homepage (NOT A)
+async function test_homepageContextPriority() {
+    const store = createPersistentStore();
+    const w = await bootWorker(store, { [A]: 'EDUCATION_WORK', [B]: 'DISTRACTION' });
+    await w.navigate(1, watch(A));
+    check('17. educational target A stored', targetFor(w, 1) === A);
+
+    await w.navigate(1, 'https://www.youtube.com/');
+    check('17. homepage context recorded for tab 1', w.monitor.youtubeHomepageContext.has(1));
+
+    await w.navigate(1, watch(B));
+    check('17. redirects to homepage, not educational A', lastUpdate(w).url === HOMEPAGE, w.calls.update);
+    check('17. educational target A is preserved (not cleared)', targetFor(w, 1) === A);
+}
+
+// 18. Educational A -> distracting B directly -> redirect to A
+async function test_noHomepageUsesEducationalTarget() {
+    const store = createPersistentStore();
+    const w = await bootWorker(store, { [A]: 'EDUCATION_WORK', [B]: 'DISTRACTION' });
+    await w.navigate(1, watch(A));
+    await w.navigate(1, watch(B));
+    check('18. redirects to educational A', lastUpdate(w).url === watch(A), w.calls.update);
+    check('18. homepage context not set', !w.monitor.youtubeHomepageContext.has(1));
+}
+
+// 19. Homepage context in Tab 1 does not affect Tab 2
+async function test_homepageContextPerTab() {
+    const store = createPersistentStore();
+    const w = await bootWorker(store, { [A]: 'EDUCATION_WORK', [D]: 'EDUCATION_WORK', [B]: 'DISTRACTION', [C]: 'DISTRACTION' });
+    await w.navigate(1, watch(A));
+    await w.navigate(2, watch(D));
+
+    await w.navigate(1, 'https://www.youtube.com/');
+    check('19. tab 1 has homepage context', w.monitor.youtubeHomepageContext.has(1));
+    check('19. tab 2 has no homepage context', !w.monitor.youtubeHomepageContext.has(2));
+
+    await w.navigate(2, watch(C));
+    check('19. tab 2 still restores to its educational D', lastUpdate(w).url === watch(D), w.calls.update);
+
+    await w.navigate(1, watch(B));
+    check('19. tab 1 restores to homepage', lastUpdate(w).url === HOMEPAGE, w.calls.update);
+}
+
+// 20. Homepage context takes priority over a stored educational target
+async function test_homepagePriorityExplicit() {
+    const store = createPersistentStore();
+    store.data[STORE_KEY] = { 1: { videoId: A, url: watch(A), updatedAt: Date.now() } };
+    const w = await bootWorker(store, { [B]: 'DISTRACTION' });
+    check('20. educational target restored from storage', targetFor(w, 1) === A);
+    await w.navigate(1, 'https://www.youtube.com/');
+    await w.navigate(1, watch(B));
+    check('20. homepage wins over stored educational target', lastUpdate(w).url === HOMEPAGE, w.calls.update);
+}
+
+// 21-23. Non-homepage YouTube pages are not homepage context
+async function test_nonHomepagePagesAreNotContext() {
+    const store = createPersistentStore();
+    const w = await bootWorker(store, { [A]: 'EDUCATION_WORK', [B]: 'DISTRACTION' });
+    const pages = {
+        search: 'https://www.youtube.com/results?search_query=cats',
+        channel: 'https://www.youtube.com/@fireship',
+        playlist: 'https://www.youtube.com/playlist?list=PL123',
+    };
+    await w.navigate(1, watch(A));
+    for (const [label, url] of Object.entries(pages)) {
+        await w.navigate(1, url);
+        check(`21-23. ${label} page is not homepage context`, !w.monitor.youtubeHomepageContext.has(1));
+    }
+    await w.navigate(1, watch(B));
+    check('21-23. restores to educational A, not homepage', lastUpdate(w).url === watch(A), w.calls.update);
+}
+
+// 24. Stale homepage context is not used after navigating elsewhere
+async function test_staleHomepageContextCleared() {
+    const store = createPersistentStore();
+    const w = await bootWorker(store, { [A]: 'EDUCATION_WORK', [B]: 'DISTRACTION' });
+    await w.navigate(1, 'https://www.youtube.com/');
+    check('24. homepage context set', w.monitor.youtubeHomepageContext.has(1));
+
+    await w.navigate(1, 'https://www.youtube.com/results?search_query=cats');
+    check('24. search page cleared homepage context', !w.monitor.youtubeHomepageContext.has(1));
+
+    await w.navigate(1, watch(A));
+    await w.navigate(1, watch(B));
+    check('24. restores to educational A (stale homepage ignored)', lastUpdate(w).url === watch(A), w.calls.update);
+}
+
+// 24b. Leaving for a non-YouTube page also clears homepage context
+async function test_homepageClearedByLeavingYouTube() {
+    const store = createPersistentStore();
+    const w = await bootWorker(store, { [A]: 'EDUCATION_WORK', [B]: 'DISTRACTION' });
+    await w.navigate(1, watch(A));
+    await w.navigate(1, 'https://www.youtube.com/');
+    await w.navigate(1, 'https://github.com/some/repo');
+    check('24b. leaving YouTube cleared homepage context', !w.monitor.youtubeHomepageContext.has(1));
+    await w.navigate(1, watch(B));
+    check('24b. restores to educational A', lastUpdate(w).url === watch(A), w.calls.update);
+}
+
+// 25. Rapid homepage -> video navigation
+async function test_rapidHomepageToVideo() {
+    const store = createPersistentStore();
+    const w = await bootWorker(store, { [A]: 'EDUCATION_WORK', [B]: 'DISTRACTION' });
+    await w.navigate(1, watch(A));
+    // onUpdated can fire several times per navigation (url, then complete).
+    await w.navigate(1, 'https://www.youtube.com/');
+    await w.navigate(1, 'https://www.youtube.com/');
+    await w.navigate(1, watch(B));
+    await w.navigate(1, watch(B));
+    const before = w.calls.update.length;
+    // First redirect goes to the homepage; a second observation of the same distracting
+    // video during that redirect may follow, so assert on the destination that matters.
+    check('25. rapid homepage->video restores to homepage', w.calls.update.some((u) => u.url === HOMEPAGE), w.calls.update);
+    check('25. first redirect is the homepage', w.calls.update[0].url === HOMEPAGE, w.calls.update);
+    check('25. at least one redirect occurred', before >= 1, w.calls.update);
+}
+
+// 26. Stale classification does not overwrite newer homepage navigation context
+async function test_staleClassificationKeepsLatestContext() {
+    const store = createPersistentStore();
+    let releaseB;
+    const delayB = (videoId) => (videoId === B ? new Promise((r) => { releaseB = r; }) : Promise.resolve());
+    const w = await bootWorker(store, { [A]: 'EDUCATION_WORK', [B]: 'DISTRACTION' }, { classifierDelay: delayB });
+
+    await w.navigate(1, watch(A));
+    // Start classifying B from a direct navigation (no homepage context).
+    w.tabs.set(1, { id: 1, url: watch(B) });
+    const pendingB = w.monitor.handleLayer2YouTube(w.tabs.get(1));
+
+    // While B classifies, the user goes to the homepage, then back to B.
+    await w.navigate(1, 'https://www.youtube.com/');
+    check('26. homepage context current while classification in flight', w.monitor.youtubeHomepageContext.has(1));
+
+    releaseB();
+    await pendingB;
+
+    // Classification is stale (video id no longer matches B if tab moved) OR matches;
+    // either way nothing may clobber the current context.
+    check('26. latest context preserved', w.monitor.youtubeHomepageContext.has(1));
+}
+
+// 27. Redirect-generated events do not loop or flip the destination
+async function test_homepageRedirectNoLoop() {
+    const store = createPersistentStore();
+    const w = await bootWorker(store, { [A]: 'EDUCATION_WORK', [B]: 'DISTRACTION' });
+    await w.navigate(1, watch(A));
+    await w.navigate(1, 'https://www.youtube.com/');
+    await w.navigate(1, watch(B));
+    const before = w.calls.update.length;
+    check('27. redirected to homepage once', lastUpdate(w).url === HOMEPAGE, w.calls.update);
+
+    // Chrome emits onUpdated for the redirect we just performed.
+    const redirected = { id: 1, url: HOMEPAGE };
+    w.tabs.set(1, redirected);
+    await w.monitor.handleTabChange(redirected);
+    await w.monitor.handleTabChange(redirected);
+    check('27. no extra redirect after landing on homepage', w.calls.update.length === before, w.calls.update);
+    check('27. homepage context still set after landing', w.monitor.youtubeHomepageContext.has(1));
+}
+
+// 28. Homepage URL equivalence
+async function test_homepageUrlVariants() {
+    const store = createPersistentStore();
+    const w = await bootWorker(store, {});
+    const m = w.monitor;
+    const positives = ['https://www.youtube.com/', 'https://www.youtube.com', 'http://youtube.com/', 'https://m.youtube.com/'];
+    const negatives = [
+        'https://www.youtube.com/results?search_query=cats',
+        'https://www.youtube.com/@fireship',
+        'https://www.youtube.com/playlist?list=PL123',
+        'https://www.youtube.com/watch?v=aaaaaaaaaaa',
+        'https://www.youtube.com/feed/subscriptions',
+        'https://www.youtube.com/shorts/aaaaaaaaaaa',
+        'https://www.youtube.com/?search_query=cats',
+        'https://example.com/',
+        '',
+    ];
+    check('28. homepage variants recognised', positives.every((u) => m.isYouTubeHomepageUrl(u) === true), positives.filter((u) => !m.isYouTubeHomepageUrl(u)));
+    check('28. non-homepage URLs rejected', negatives.every((u) => m.isYouTubeHomepageUrl(u) === false), negatives.filter((u) => m.isYouTubeHomepageUrl(u)));
+}
+
 async function main() {
-    console.log('Layer 2 per-tab restore target tests (REAL background_simple.js, mocked chrome API)\n');
+    console.log('Layer 2 per-tab restore target + homepage context tests (REAL background_simple.js, mocked chrome API)\n');
     const suite = [
         test_singleTabRedirect,
         test_secondTabOwnTarget,
@@ -332,6 +515,17 @@ async function main() {
         test_storageFailure,
         test_noRedirectLoop,
         test_noGenericFallbackSources,
+        test_homepageContextPriority,
+        test_noHomepageUsesEducationalTarget,
+        test_homepageContextPerTab,
+        test_homepagePriorityExplicit,
+        test_nonHomepagePagesAreNotContext,
+        test_staleHomepageContextCleared,
+        test_homepageClearedByLeavingYouTube,
+        test_rapidHomepageToVideo,
+        test_staleClassificationKeepsLatestContext,
+        test_homepageRedirectNoLoop,
+        test_homepageUrlVariants,
     ];
     for (const t of suite) {
         try {
