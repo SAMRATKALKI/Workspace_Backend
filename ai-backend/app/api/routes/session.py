@@ -7,65 +7,105 @@ retrieving, updating, and listing study sessions.
 
 import logging
 from datetime import datetime
-from fastapi import APIRouter, Depends, HTTPException
+from typing import Any, Dict, Optional, Tuple
+
+from fastapi import APIRouter, Depends, Header, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
-from app.models.requests import SessionStartRequest, SessionEndRequest
+
+from app.core.auth import get_optional_user, verify_clerk_token
+from app.core.config import get_settings
+from app.core.database import get_db
+from app.models.requests import SessionEndRequest, SessionStartRequest
 from app.models.responses import (
-    SessionStartResponse, 
-    SessionGetResponse, 
+    FocusSessionResponse,
     SessionEndResponse,
+    SessionGetResponse,
+    SessionStartResponse,
     UserSessionsResponse,
-    FocusSessionResponse
 )
 from app.services.session_service import SessionService
-from app.core.auth import get_current_user, get_optional_user
-from app.core.database import get_db
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/session", tags=["Sessions"])
 
 
+async def resolve_session_caller(
+    authorization: Optional[str] = Header(None),
+) -> Tuple[Optional[Dict[str, Any]], bool]:
+    """Resolve caller identity for session endpoints.
+
+    Returns (claims, clerk_configured).
+    - Valid token + Clerk configured -> (claims, True)
+    - No token + Clerk configured -> (None, True)  (anonymous guest path)
+    - Invalid/expired token + Clerk configured -> raises 401
+    - Clerk not configured -> (None, False)  (local/guest path)
+    """
+    settings = get_settings()
+    if not settings.clerk_jwks_url:
+        return None, False
+
+    if not authorization:
+        return None, True
+
+    claims = await verify_clerk_token(authorization)
+    if claims is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or missing authentication token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return claims, True
+
+
+def check_session_access(
+    session_user_id: str,
+    claims: Optional[Dict[str, Any]],
+    clerk_configured: bool,
+) -> None:
+    """Enforce session ownership per Phase A contract.
+
+    Delegates to the canonical implementation in SessionService so session
+    routes and event recording share identical authorization semantics.
+    """
+    SessionService.check_session_access(session_user_id, claims, clerk_configured)
+
+
+# Back-compat alias for existing in-module callers (Phase A/B).
+_check_session_access = check_session_access
+
+
 @router.post("/start", response_model=SessionStartResponse)
 async def start_session(
     request: SessionStartRequest,
-    current_user=Depends(get_optional_user),
+    caller=Depends(resolve_session_caller),
     session: AsyncSession = Depends(get_db),
 ):
     """
     Start a new study session.
-    
-    Args:
-        request: Session start request with subject and goal
-        current_user: Optional authenticated user
-        
-    Returns:
-        SessionStartResponse: Created session data
-        
-    Raises:
-        HTTPException: If session creation fails
+
+    Authenticated callers: user_id is derived from the verified Clerk identity;
+    any client-supplied user_id is ignored. Unauthenticated callers (no token)
+    create a guest session (user_id="guest"). Invalid tokens are rejected.
     """
+    claims, _clerk_configured = caller
     try:
-        # Get user ID from auth or request
-        user_id = current_user.get("sub") if current_user else request.user_id
-        if not user_id:
-            user_id = "guest"  # Fallback for unauthenticated users
-        
+        if claims and claims.get("sub"):
+            user_id = claims["sub"]
+        else:
+            user_id = "guest"
+
         logger.debug(f"📝 Starting session for user {user_id}: {request.subject}")
-        
-        # Create session
-        session = await SessionService.create_session(
+
+        created = await SessionService.create_session(
             subject=request.subject,
             user_id=user_id,
             goal_minutes=request.goal_minutes,
             session=session,
         )
-        
-        return SessionStartResponse(
-            success=True,
-            data={"session": session}
-        )
-        
+
+        return SessionStartResponse(success=True, data={"session": created})
+
     except ValueError as e:
         logger.warning(f"⚠️ Invalid session start request: {e}")
         raise HTTPException(status_code=400, detail=str(e))
@@ -77,41 +117,26 @@ async def start_session(
 @router.get("/{session_id}", response_model=SessionGetResponse)
 async def get_session(
     session_id: str,
-    current_user=Depends(get_current_user),
-    session: AsyncSession = Depends(get_db),
+    caller=Depends(resolve_session_caller),
+    db: AsyncSession = Depends(get_db),
 ):
+    """Retrieve session by ID.
+
+    Supports guest retrieval via the approved unguessable session-ID (bearer)
+    contract and authenticated retrieval by verified Clerk identity. Invalid
+    tokens are rejected; missing tokens follow the guest/anonymous path.
     """
-    Retrieve session by ID.
-    
-    Args:
-        session_id: Session identifier
-        current_user: Authenticated user
-        
-    Returns:
-        SessionGetResponse: Session data
-        
-    Raises:
-        HTTPException: If session not found or access denied
-    """
+    claims, clerk_configured = caller
     try:
         logger.debug(f"🔍 Retrieving session: {session_id}")
-        
-        # Get session
-        session = await SessionService.get_session(session_id, session=session)
-        if not session:
+        session_data = await SessionService.get_session(session_id, session=db)
+        if not session_data:
             raise HTTPException(status_code=404, detail="Session not found")
-        
-        # Verify user ownership (optional - depends on security requirements)
-        user_id = current_user.get("sub")
-        if session.user_id != user_id:
-            logger.warning(f"⚠️ User {user_id} attempted to access session {session_id} owned by {session.user_id}")
-            raise HTTPException(status_code=403, detail="Access denied")
-        
-        return SessionGetResponse(
-            success=True,
-            data={"session": session}
-        )
-        
+
+        _check_session_access(session_data.user_id, claims, clerk_configured)
+
+        return SessionGetResponse(success=True, data={"session": session_data})
+
     except HTTPException:
         raise
     except Exception as e:
@@ -123,50 +148,34 @@ async def get_session(
 async def end_session(
     session_id: str,
     request: SessionEndRequest,
-    current_user=Depends(get_current_user),
-    session: AsyncSession = Depends(get_db),
+    caller=Depends(resolve_session_caller),
+    db: AsyncSession = Depends(get_db),
 ):
+    """End a session and save results.
+
+    Applies the same guest/authenticated ownership rules as GET.
     """
-    End a session and save results.
-    
-    Args:
-        session_id: Session identifier
-        request: Session end request with results
-        current_user: Authenticated user
-        
-    Returns:
-        SessionEndResponse: Updated session data
-        
-    Raises:
-        HTTPException: If session not found or update fails
-    """
+    claims, clerk_configured = caller
     try:
         logger.debug(f"📊 Ending session: {session_id}")
-        
-        # Verify session exists and user owns it
-        existing_session = await SessionService.get_session(session_id, session=session)
-        if not existing_session:
+
+        existing = await SessionService.get_session(session_id, session=db)
+        if not existing:
             raise HTTPException(status_code=404, detail="Session not found")
-        
-        user_id = current_user.get("sub")
-        if existing_session.user_id != user_id:
-            raise HTTPException(status_code=403, detail="Access denied")
-        
-        # Update session
-        updated_session = await SessionService.update_session(
+
+        _check_session_access(existing.user_id, claims, clerk_configured)
+
+        updated = await SessionService.update_session(
             session_id=session_id,
             average_focus=request.average_focus,
             scores=request.scores,
             timeline=request.timeline,
             sites=request.sites,
-            session=session,
+            session=db,
         )
-        
-        return SessionEndResponse(
-            success=True,
-            data={"session": updated_session}
-        )
-        
+
+        return SessionEndResponse(success=True, data={"session": updated})
+
     except HTTPException:
         raise
     except ValueError as e:
@@ -180,38 +189,36 @@ async def end_session(
 @router.get("/user/{user_id}", response_model=UserSessionsResponse)
 async def get_user_sessions(
     user_id: str,
-    current_user=Depends(get_current_user),
-    session: AsyncSession = Depends(get_db),
+    caller=Depends(resolve_session_caller),
+    db: AsyncSession = Depends(get_db),
 ):
+    """Get all sessions for a user.
+
+    Authenticated callers may only list their own sessions. Guest callers
+    cannot enumerate the shared guest identity (rejected) to avoid exposing
+    all guest sessions.
     """
-    Get all sessions for a user.
-    
-    Args:
-        user_id: User identifier
-        current_user: Authenticated user
-        
-    Returns:
-        UserSessionsResponse: List of user sessions
-        
-    Raises:
-        HTTPException: If access denied or retrieval fails
-    """
+    claims, clerk_configured = caller
     try:
-        # Verify user can only access their own sessions
-        auth_user_id = current_user.get("sub")
-        if user_id != auth_user_id:
+        if claims is not None:
+            caller_id = claims.get("sub")
+            if user_id != caller_id:
+                raise HTTPException(status_code=403, detail="Access denied")
+        else:
+            # No safe guest listing: session IDs are bearer credentials and
+            # the guest identity is shared across unauthenticated callers.
+            if clerk_configured:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Invalid or missing authentication token",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
             raise HTTPException(status_code=403, detail="Access denied")
-        
+
         logger.debug(f"👤 Retrieving sessions for user: {user_id}")
-        
-        # Get user sessions
-        sessions = await SessionService.get_user_sessions(user_id, session=session)
-        
-        return UserSessionsResponse(
-            success=True,
-            data={"sessions": sessions}
-        )
-        
+        sessions = await SessionService.get_user_sessions(user_id, session=db)
+        return UserSessionsResponse(success=True, data={"sessions": sessions})
+
     except HTTPException:
         raise
     except Exception as e:

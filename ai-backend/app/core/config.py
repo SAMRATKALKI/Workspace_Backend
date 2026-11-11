@@ -28,13 +28,8 @@ class Settings(BaseSettings):
     # Database
     # ============================================================
 
-    # PostgreSQL — Phase 2 database
+    # PostgreSQL — sole persistence layer
     database_url: Optional[str] = None
-
-    # MongoDB — retained temporarily during migration.
-    # Do not remove until MongoDB-dependent services are migrated.
-    mongodb_url: str = "mongodb://localhost:27017"
-    mongodb_db_name: str = "workspace_ai"
 
     # ============================================================
     # Authentication (Clerk)

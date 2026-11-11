@@ -10,8 +10,27 @@ const EDUCATIONAL_TARGETS_KEY = 'layer2EducationalRestoreTargets';
 // Layer 2: fallback destination when the current tab has no usable educational target.
 const LAYER2_FALLBACK_URL = 'https://www.youtube.com/';
 
+// Lifecycle & warm-readiness
+const LIFECYCLE_STATE_KEY = 'workspaceLifecycleState';
+const READINESS_CACHE_KEY = 'workspaceReadinessCache';
+const ACTIVE_SESSION_RUNTIME_KEY = 'workspaceActiveSessionRuntime';
+// chrome.storage.session survives MV3 service-worker restarts but is cleared on extension reload,
+// allowing active sessions to be restored after worker suspension without auto-starting on reload.
+const READINESS_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const BACKEND_BASE_URL = 'http://localhost:8000';
+const WARMUP_TEST_VIDEO_IDS = ['dQw4w9WgXcQ', 'rfscVS0vtbw']; // mixed/known IDs for connectivity+extraction readiness checks
+
 class WorkSpaceMonitor {
     constructor() {
+        this.lifecycleState = 'PREPARING';
+        this.lifecycleMessage = 'Initializing background systems.';
+        this.lifecycleDetail = '';
+        this.readiness = null;
+        this.readinessPromise = null;
+        this.lifecycleOperation = Promise.resolve();
+        this.backendSessionId = null;
+        this.sessionActivationId = 0;
+
         this.sessionActive = false;
         this.lastBlockAt = 0;
         this.currentTab = null;
@@ -145,23 +164,302 @@ class WorkSpaceMonitor {
     }
 
     init() {
-        console.log('🚀 Tab Monitor initialized');
-        // Wire up listeners immediately so no Chrome event is missed, but only start
-        // processing navigations once the persisted Layer 2 restore target is loaded.
-        // This keeps the restore target from being read before it is restored.
-        this.educationalRestoreTargetsReady
-            .then(() => {
-                this.setupMessageListeners();
-                this.setupTabListeners();
-                this.startSession(); // Auto-start session
-                console.log('🚀 Tab monitor listening (Layer 2 restore target loaded)');
-            })
-            .catch((error) => {
+        console.log('🚀 WorkSpace Monitor initializing (warm-ready architecture)');
+        // Register listeners immediately so navigation events are never missed while
+        // async restore/warmup work runs (fixes delayed Layer 2 activation).
+        this.setupMessageListeners();
+        this.setupTabListeners();
+
+        this.readinessPromise = (async () => {
+            try {
+                await this.educationalRestoreTargetsReady;
+            } catch (error) {
                 console.log('[Layer2] Restore target restore failed, continuing without it:', error && error.message);
-                this.setupMessageListeners();
-                this.setupTabListeners();
-                this.startSession(); // Auto-start session
-            });
+            }
+            try {
+                await this.restoreLifecycleState();
+            } catch (e) {
+                // ignore
+            }
+            try {
+                await this.ensureWarmReady();
+            } catch (e) {
+                // ignore
+            }
+            console.log('🚀 WorkSpace monitor initialized');
+            return this.readiness;
+        })();
+    }
+
+    getPublicState() {
+        return {
+            lifecycleState: this.lifecycleState,
+            message: this.lifecycleMessage,
+            detail: this.lifecycleDetail,
+            readiness: this.readiness,
+            session: {
+                active: this.sessionActive,
+                backendSessionId: this.backendSessionId,
+                startTime: this.startTime,
+                blockedCount: this.blockedCount
+            }
+        };
+    }
+
+    async broadcastState() {
+        try {
+            await chrome.runtime.sendMessage({ type: 'lifecycle_state_changed', state: this.getPublicState() });
+        } catch (e) {
+            // Popup may not be open; ignore
+        }
+    }
+
+    async setLifecycleState(state, message = '', detail = '', extra = {}) {
+        this.lifecycleState = state;
+        this.lifecycleMessage = message || this.lifecycleMessage || '';
+        this.lifecycleDetail = detail || '';
+        if (extra.readiness !== undefined) this.readiness = extra.readiness;
+        await this.persistLifecycleState();
+        this.updateActionBadge();
+        await this.broadcastState();
+    }
+
+    async persistActiveSessionRuntime() {
+        try {
+            if (!chrome.storage || !chrome.storage.session) return;
+            if (this.sessionActive && this.backendSessionId && this.lifecycleState === 'ACTIVE') {
+                await chrome.storage.session.set({
+                    [ACTIVE_SESSION_RUNTIME_KEY]: {
+                        sessionActive: true,
+                        backendSessionId: this.backendSessionId,
+                        startTime: this.startTime,
+                        blockedCount: this.blockedCount,
+                        lifecycleState: 'ACTIVE',
+                        lifecycleMessage: this.lifecycleMessage || 'Session active.',
+                        lifecycleDetail: this.lifecycleDetail || '',
+                        persistedAt: Date.now()
+                    }
+                });
+            } else {
+                await chrome.storage.session.remove([ACTIVE_SESSION_RUNTIME_KEY]);
+            }
+        } catch (e) {
+            console.log('[Lifecycle] Failed to persist active session runtime:', e && e.message);
+        }
+    }
+
+    async clearActiveSessionRuntime() {
+        try {
+            if (!chrome.storage || !chrome.storage.session) return;
+            await chrome.storage.session.remove([ACTIVE_SESSION_RUNTIME_KEY]);
+        } catch (e) {
+            console.log('[Lifecycle] Failed to clear active session runtime:', e && e.message);
+        }
+    }
+
+    async persistLifecycleState() {
+        try {
+            const payload = {
+                lifecycleState: this.lifecycleState,
+                lifecycleMessage: this.lifecycleMessage,
+                lifecycleDetail: this.lifecycleDetail,
+                sessionActive: this.sessionActive,
+                backendSessionId: this.backendSessionId,
+                startTime: this.startTime,
+                blockedCount: this.blockedCount,
+                readiness: this.readiness
+            };
+            await chrome.storage.local.set({ [LIFECYCLE_STATE_KEY]: payload });
+            await this.persistActiveSessionRuntime();
+        } catch (e) {
+            console.log('[Lifecycle] Failed to persist lifecycle state:', e && e.message);
+        }
+    }
+
+    async restoreLifecycleState() {
+        try {
+            const stored = await chrome.storage.local.get([LIFECYCLE_STATE_KEY, READINESS_CACHE_KEY]);
+            let runtime = null;
+            try {
+                if (chrome.storage && chrome.storage.session) {
+                    const sessionStored = await chrome.storage.session.get([ACTIVE_SESSION_RUNTIME_KEY]);
+                    runtime = sessionStored ? sessionStored[ACTIVE_SESSION_RUNTIME_KEY] : null;
+                }
+            } catch (e) {
+                runtime = null;
+            }
+
+            const s = stored[LIFECYCLE_STATE_KEY];
+            if (s && typeof s === 'object') {
+                this.lifecycleMessage = s.lifecycleMessage || this.lifecycleMessage;
+                this.lifecycleDetail = s.lifecycleDetail || '';
+                this.readiness = s.readiness || this.readiness;
+            }
+            if (!this.readiness && stored[READINESS_CACHE_KEY]) {
+                this.readiness = stored[READINESS_CACHE_KEY];
+            }
+
+            // Restore active session only from chrome.storage.session (survives MV3 service-worker
+            // restart/suspension but is cleared on extension reload), so we never auto-activate a
+            // new session on reload while still recovering correctly after worker restarts.
+            if (runtime && runtime.sessionActive && runtime.backendSessionId) {
+                this.sessionActive = true;
+                this.backendSessionId = runtime.backendSessionId;
+                this.startTime = runtime.startTime || null;
+                this.blockedCount = typeof runtime.blockedCount === 'number' ? runtime.blockedCount : 0;
+                this.lifecycleState = 'ACTIVE';
+                this.lifecycleMessage = runtime.lifecycleMessage || 'Session active.';
+                this.lifecycleDetail = runtime.lifecycleDetail || '';
+            } else {
+                // Never auto-create or auto-reactivate a real session on extension load/reload.
+                this.sessionActive = false;
+                this.backendSessionId = null;
+                this.startTime = null;
+                this.blockedCount = 0;
+                this.lifecycleState = this.readiness && this.readiness.ok ? 'READY' : 'PREPARING';
+            }
+            await this.persistLifecycleState();
+        } catch (e) {
+            console.log('[Lifecycle] Failed to restore lifecycle state:', e && e.message);
+            this.sessionActive = false;
+            this.backendSessionId = null;
+            this.startTime = null;
+            this.blockedCount = 0;
+            this.lifecycleState = 'PREPARING';
+        }
+    }
+
+    isReadinessCacheValid(cache) {
+        if (!cache || !cache.ok || !cache.checkedAt) return false;
+        return (Date.now() - cache.checkedAt) < READINESS_CACHE_TTL_MS;
+    }
+
+    async loadReadinessCache() {
+        try {
+            const stored = await chrome.storage.local.get([READINESS_CACHE_KEY]);
+            return stored[READINESS_CACHE_KEY] || null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    async saveReadinessCache(cache) {
+        try {
+            await chrome.storage.local.set({ [READINESS_CACHE_KEY]: cache });
+        } catch (e) {
+            console.log('[Lifecycle] Failed to save readiness cache:', e && e.message);
+        }
+    }
+
+    async checkBackendConnectivity() {
+        try {
+            const controller = typeof AbortController === 'function' ? new AbortController() : null;
+            const timeoutId = controller ? setTimeout(() => controller.abort(), 4000) : null;
+            const res = await fetch(`${BACKEND_BASE_URL}/health`, { signal: controller ? controller.signal : undefined });
+            if (timeoutId) clearTimeout(timeoutId);
+            if (!res.ok) return { ok: false, error: `Health check failed (HTTP ${res.status})` };
+            return { ok: true };
+        } catch (e) {
+            return { ok: false, error: e && e.message ? e.message : String(e) };
+        }
+    }
+
+    async runWarmupChecks(force = false) {
+        if (this.sessionActive) {
+            return this.readiness || { ok: true, checkedAt: Date.now(), reused: true };
+        }
+
+        const cached = await this.loadReadinessCache();
+        if (!force && this.isReadinessCacheValid(cached)) {
+            this.readiness = { ...cached, reused: true };
+            await this.setLifecycleState('READY', 'All systems ready.', 'Using cached warm-readiness checks.', { readiness: this.readiness });
+            return this.readiness;
+        }
+
+        await this.setLifecycleState('PREPARING', 'Preparing background systems...', 'Checking dependencies and warming Layer 2 safely.');
+
+        const details = {
+            checkedAt: Date.now(),
+            backend: { ok: false },
+            layer1: { ok: true },
+            layer2: { ok: false, results: {} },
+            sessionApi: { ok: false }
+        };
+
+        try {
+            const sampleBlocked = this.classifyDomain('https://www.instagram.com/');
+            const sampleAllowed = this.classifyDomain('https://github.com/');
+            const sampleYoutube = this.classifyDomain('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+            details.layer1.ok = !!(sampleBlocked && sampleBlocked.category === 'BLOCKED_DOMAIN'
+                && sampleAllowed && sampleAllowed.category === 'ALLOWED_DOMAIN'
+                && sampleYoutube && sampleYoutube.category === 'MIXED_CONTENT_DOMAIN');
+            if (!details.layer1.ok) details.layer1.error = 'Layer 1 domain classification sanity check failed';
+        } catch (e) {
+            details.layer1.ok = false;
+            details.layer1.error = e && e.message ? e.message : String(e);
+        }
+
+        details.backend = await this.checkBackendConnectivity();
+        details.sessionApi.ok = !!details.backend.ok;
+
+        if (details.backend.ok) {
+            for (const videoId of WARMUP_TEST_VIDEO_IDS) {
+                try {
+                    const extracted = typeof extractYouTubeVideoId === 'function'
+                        ? extractYouTubeVideoId(`https://www.youtube.com/watch?v=${videoId}`)
+                        : null;
+                    if (extracted !== videoId) {
+                        throw new Error('Video ID extraction failed');
+                    }
+                    const result = await this.classifyYouTubeWithBackend(videoId);
+                    const valid = result && ['EDUCATION_WORK', 'DISTRACTION', 'ERROR'].includes(result.classification);
+                    details.layer2.results[videoId] = { ok: !!valid, classification: result && result.classification, error: result && result.error };
+                    if (!valid) {
+                        details.layer2.ok = false;
+                        details.layer2.error = `Invalid classification response for ${videoId}`;
+                    }
+                } catch (e) {
+                    details.layer2.results[videoId] = { ok: false, error: e && e.message ? e.message : String(e) };
+                    details.layer2.ok = false;
+                    details.layer2.error = details.layer2.results[videoId].error;
+                }
+            }
+            if (!details.layer2.error) details.layer2.ok = true;
+        } else {
+            details.layer2.ok = false;
+            details.layer2.error = 'Backend unavailable; Layer 2 readiness cannot be verified';
+        }
+
+        const ok = !!(details.layer1.ok && details.backend.ok && details.layer2.ok && details.sessionApi.ok);
+        const readiness = { ok, ...details };
+        this.readiness = readiness;
+        await this.saveReadinessCache(readiness);
+
+        if (ok) {
+            await this.setLifecycleState('READY', 'All systems ready.', 'Background warm-up complete. Click Start Session to activate.', { readiness });
+        } else {
+            const problems = [];
+            if (!details.backend.ok) problems.push(`Backend: ${details.backend.error || 'unavailable'}`);
+            if (!details.layer1.ok) problems.push(`Layer 1: ${details.layer1.error || 'not ready'}`);
+            if (!details.layer2.ok) problems.push(`Layer 2: ${details.layer2.error || 'not ready'}`);
+            const detail = problems.join(' | ') || 'One or more critical dependencies are unavailable.';
+            await this.setLifecycleState('DEGRADED', 'System not ready.', detail, { readiness });
+        }
+
+        return readiness;
+    }
+
+    async ensureWarmReady(options = {}) {
+        const force = !!options.force;
+        if (this.sessionActive) return this.readiness;
+        if (this.lifecycleState === 'READY' && this.isReadinessCacheValid(this.readiness) && !force) return this.readiness;
+        return this.runWarmupChecks(force);
+    }
+
+    enqueueLifecycleOperation(op) {
+        const run = this.lifecycleOperation.then(op, op);
+        this.lifecycleOperation = run.catch(() => {});
+        return run;
     }
 
     // ---- Layer 2: educational YouTube restore target ----
@@ -457,6 +755,7 @@ class WorkSpaceMonitor {
      * no blocked.html, no AI, no backend.
      */
     async enforceLayer1Block(tab, hostname) {
+        if (!this.sessionActive || this.lifecycleState !== 'ACTIVE') return;
         if (!tab || !tab.id) return;
         if (this.processingTabs.has(tab.id)) {
             console.log(`[WorkSpace][L1] Tab ${tab.id} already being processed, skipping`);
@@ -470,6 +769,7 @@ class WorkSpaceMonitor {
         }
         this.blockedCount++;
         this.lastBlockAt = Date.now();
+        this.persistActiveSessionRuntime();
 
         console.log(`[WorkSpace][L1] ${hostname} → BLOCKED_DOMAIN enforcement for tab ${tab.id}`);
 
@@ -532,15 +832,22 @@ class WorkSpaceMonitor {
     }
 
     /**
-     * In-browser badge feedback so a block is visible even if OS notifications
-     * are suppressed (browser settings, focus mode, etc.).
+     * In-browser badge feedback reflecting lifecycle/session state.
      */
     updateActionBadge() {
         try {
-            chrome.action.setBadgeText({
-                text: String(this.blockedCount || 0)
-            });
-            chrome.action.setBadgeBackgroundColor({ color: '#ef4444' });
+            if (this.sessionActive && this.lifecycleState === 'ACTIVE') {
+                chrome.action.setBadgeText({ text: String(this.blockedCount || 0) });
+                chrome.action.setBadgeBackgroundColor({ color: '#ef4444' });
+            } else if (this.lifecycleState === 'READY') {
+                chrome.action.setBadgeText({ text: '' });
+            } else if (this.lifecycleState === 'PREPARING' || this.lifecycleState === 'STARTING') {
+                chrome.action.setBadgeText({ text: '…' });
+                chrome.action.setBadgeBackgroundColor({ color: '#2563eb' });
+            } else {
+                chrome.action.setBadgeText({ text: '!' });
+                chrome.action.setBadgeBackgroundColor({ color: '#f59e0b' });
+            }
         } catch (error) {
             console.log('[WorkSpace][L1] Badge update failed:', error.message);
         }
@@ -570,7 +877,9 @@ class WorkSpaceMonitor {
         if (!tab || !tab.id || !tab.url) return;
         const tabId = tab.id;
         const url = tab.url;
-        console.log('[Layer2] Navigation detected');
+        const navigationId = `${tabId}:${Date.now()}:${url}`;
+        console.log(`[Layer2][YOUTUBE_NAVIGATION_DETECTED] tab=${tabId} url=${url} nav=${navigationId}`);
+        this.reportLayer2Event({ event: 'YOUTUBE_NAVIGATION_DETECTED', url, tab_id: tabId, reason: navigationId });
 
         // 1. Extract video ID (Section 5, 6, 7)
         const videoId = typeof extractYouTubeVideoId === 'function'
@@ -578,9 +887,9 @@ class WorkSpaceMonitor {
             : null;
 
         if (!videoId) {
-            console.log('[Layer2] YouTube page detected');
-            console.log('[Layer2] No video ID');
-            console.log('[Layer2] No Layer 2 classification');
+            console.log(`[Layer2] YouTube page detected tab=${tabId} url=${url}`);
+            console.log(`[Layer2][VIDEO_ID_EXTRACTED] tab=${tabId} video_id=null nav=${navigationId}`);
+            console.log(`[Layer2] No Layer 2 classification tab=${tabId}`);
             // Track YouTube homepage/search/channel as previous user activity
             this.previousUserActivity.set(tabId, { url: url, type: 'youtube_homepage', timestamp: Date.now() });
             console.log(`[Layer2] PREVIOUS_USER_ACTIVITY (homepage) updated for tab ${tabId}: ${url}`);
@@ -590,20 +899,22 @@ class WorkSpaceMonitor {
             return;
         }
 
-        console.log('[Layer2] YouTube video detected');
-        console.log(`[Layer2] Video ID: ${videoId}`);
+        console.log(`[Layer2] YouTube video detected tab=${tabId} url=${url}`);
+        console.log(`[Layer2][VIDEO_ID_EXTRACTED] tab=${tabId} video_id=${videoId} nav=${navigationId}`);
+        this.reportLayer2Event({ event: 'VIDEO_ID_EXTRACTED', video_id: videoId, url, tab_id: tabId, reason: navigationId });
 
         // Prevent duplicate concurrent classification for same tab & video ID
         const existingState = this.layer2State.get(tabId);
         if (existingState && existingState.videoId === videoId && existingState.analyzing) {
-            console.log(`[Layer2] Video ${videoId} already being classified for tab ${tabId}, skipping duplicate`);
+            console.log(`[Layer2] Video ${videoId} already being classified for tab ${tabId}, skipping duplicate nav=${navigationId}`);
             return;
         }
 
         // Record analysis state for race condition handling (Section 22)
-        this.layer2State.set(tabId, { videoId, url, analyzing: true, timestamp: Date.now() });
+        this.layer2State.set(tabId, { videoId, url, analyzing: true, timestamp: Date.now(), navigationId });
 
-        console.log('[Layer2] Classification started');
+        console.log(`[Layer2][CLASSIFICATION_STARTED] tab=${tabId} video_id=${videoId} nav=${navigationId}`);
+        this.reportLayer2Event({ event: 'CLASSIFICATION_STARTED', video_id: videoId, url, tab_id: tabId, reason: navigationId });
         try {
             // A YouTube video page is never the homepage — clicking a video from the
             // homepage keeps the homepage context set (so the user is sent back there).
@@ -618,14 +929,16 @@ class WorkSpaceMonitor {
             let result;
             if (this.youtubeClassificationCache.has(videoId)) {
                 result = this.youtubeClassificationCache.get(videoId);
-                console.log(`[Layer2] Cache hit for video ${videoId}: ${result.classification}`);
+                console.log(`[Layer2] Cache hit for video ${videoId}: ${result.classification} tab=${tabId} nav=${navigationId}`);
             } else {
-                console.log('[Layer2] Sending video ID to classifier');
+                console.log(`[Layer2] Sending video ID to classifier tab=${tabId} video_id=${videoId} nav=${navigationId}`);
                 result = await this.classifyYouTubeWithBackend(videoId);
                 if (result && result.classification !== 'ERROR') {
                     this.youtubeClassificationCache.set(videoId, result);
                 }
             }
+            console.log(`[Layer2][CLASSIFICATION_RESPONSE_RECEIVED] tab=${tabId} video_id=${videoId} classification=${result && result.classification} nav=${navigationId}`);
+            this.reportLayer2Event({ event: 'CLASSIFICATION_RESPONSE_RECEIVED', video_id: videoId, url, tab_id: tabId, reason: `${navigationId}:${result && result.classification}` });
 
             // CRITICAL SPA NAVIGATION / RACE CONDITION CHECK:
             // Ensure the tab still exists and is still on the same video ID.
@@ -633,26 +946,22 @@ class WorkSpaceMonitor {
             try {
                 activeTab = await chrome.tabs.get(tabId);
             } catch (err) {
-                console.log('[Layer2] Stale classification ignored');
+                console.log(`[Layer2][CLASSIFICATION_STALE_RESPONSE_IGNORED] tab=${tabId} video_id=${videoId} reason=TAB_UNAVAILABLE nav=${navigationId}`);
                 this.reportLayer2Event({
-                    event: 'STALE_RESULT',
+                    event: 'CLASSIFICATION_STALE_RESPONSE_IGNORED',
                     video_id: videoId,
                     url,
                     tab_id: tabId,
                     reason: `TAB_UNAVAILABLE: ${err.message}`
                 });
+                this.reportLayer2Event({ event: 'STALE_RESULT', video_id: videoId, url, tab_id: tabId, reason: `TAB_UNAVAILABLE: ${err.message}` });
                 return;
             }
 
             if (!activeTab || !activeTab.url) {
-                console.log('[Layer2] Stale classification ignored');
-                this.reportLayer2Event({
-                    event: 'STALE_RESULT',
-                    video_id: videoId,
-                    url,
-                    tab_id: tabId,
-                    reason: 'TAB_URL_UNAVAILABLE'
-                });
+                console.log(`[Layer2][CLASSIFICATION_STALE_RESPONSE_IGNORED] tab=${tabId} video_id=${videoId} reason=TAB_URL_UNAVAILABLE nav=${navigationId}`);
+                this.reportLayer2Event({ event: 'CLASSIFICATION_STALE_RESPONSE_IGNORED', video_id: videoId, url, tab_id: tabId, reason: 'TAB_URL_UNAVAILABLE' });
+                this.reportLayer2Event({ event: 'STALE_RESULT', video_id: videoId, url, tab_id: tabId, reason: 'TAB_URL_UNAVAILABLE' });
                 return;
             }
 
@@ -661,45 +970,46 @@ class WorkSpaceMonitor {
                 : null;
 
             if (currentVideoId !== videoId) {
-                console.log('[Layer2] Stale classification ignored');
+                console.log(`[Layer2][CLASSIFICATION_STALE_RESPONSE_IGNORED] tab=${tabId} video_id=${videoId} current=${currentVideoId} nav=${navigationId}`);
                 this.reportLayer2Event({
-                    event: 'STALE_RESULT',
+                    event: 'CLASSIFICATION_STALE_RESPONSE_IGNORED',
                     video_id: videoId,
                     url,
                     tab_id: tabId,
                     reason: `NAVIGATED_TO:${activeTab.url}`
                 });
+                this.reportLayer2Event({ event: 'STALE_RESULT', video_id: videoId, url, tab_id: tabId, reason: `NAVIGATED_TO:${activeTab.url}` });
+                return;
+            }
+
+            // Prevent stale/late enforcement after stop or deactivation
+            if (!this.sessionActive || this.lifecycleState !== 'ACTIVE') {
+                console.log('[Layer2] Session inactive/stopped, discarding classification result');
                 return;
             }
 
             // Category Mapping & Enforcement (Section 12, 13, 14, 20)
             if (result.classification === 'EDUCATION_WORK') {
-                console.log('[Layer2] Classification result: EDUCATION_WORK');
-                console.log('[Layer2] Enforcement action: ALLOW');
+                console.log(`[Layer2] Classification result: EDUCATION_WORK tab=${tabId} video_id=${videoId} nav=${navigationId}`);
+                console.log(`[Layer2] Enforcement action: ALLOW tab=${tabId}`);
                 // Record this educational video as the restore target for THIS tab only.
                 // Reached only after the freshness checks above (tab exists + same video).
                 if (this.storeEducationalTarget(tabId, videoId, activeTab.url)) {
                     const storedTarget = this.educationalRestoreTargets.get(tabId);
-                    console.log(`[Layer2] Educational restore target updated for tab ${tabId}: ${storedTarget.url}`);
-                    this.reportLayer2Event({
-                        event: 'EDUCATION_STORED',
-                        video_id: videoId,
-                        url: storedTarget.url,
-                        tab_id: tabId
-                    });
+                    console.log(`[Layer2][EDUCATIONAL_TARGET_UPDATED] tab=${tabId} video_id=${storedTarget.videoId} target=${storedTarget.url} nav=${navigationId}`);
+                    this.reportLayer2Event({ event: 'EDUCATION_STORED', video_id: videoId, url: storedTarget.url, tab_id: tabId });
+                    this.reportLayer2Event({ event: 'EDUCATIONAL_TARGET_UPDATED', video_id: storedTarget.videoId, url: storedTarget.url, tab_id: tabId });
                 }
             } else if (result.classification === 'DISTRACTION') {
-                console.log('[Layer2] Classification result: DISTRACTION');
+                if (!this.sessionActive || this.lifecycleState !== 'ACTIVE') {
+                    console.log(`[Layer2][ENFORCEMENT_SKIPPED] tab=${tabId} reason=SESSION_INACTIVE nav=${navigationId}`);
+                    return;
+                }
+                console.log(`[Layer2][DISTRACTION_DETECTED] tab=${tabId} video_id=${videoId} url=${activeTab.url} nav=${navigationId}`);
                 const currentTarget = this.educationalRestoreTargets.get(tabId);
                 console.log(`[Layer2] Educational restore target for tab ${tabId}: ${currentTarget ? currentTarget.url : 'none'}`);
-                console.log('[Layer2] Enforcement action: REDIRECT');
-                this.reportLayer2Event({
-                    event: 'DISTRACTION_DETECTED',
-                    video_id: videoId,
-                    url: activeTab.url,
-                    tab_id: tabId
-                });
-                await this.enforceLayer2Block(activeTab, arrivedWithHomepageContext);
+                this.reportLayer2Event({ event: 'DISTRACTION_DETECTED', video_id: videoId, url: activeTab.url, tab_id: tabId });
+                await this.enforceLayer2Block(activeTab, arrivedWithHomepageContext, { navigationId, sourceVideoId: videoId, sourceUrl: activeTab.url });
             } else {
                 // Fail-open policy on technical/API error (Section 19)
                 console.log(`[Layer2] Classification error: backend returned ${result.classification} (${result.error || 'unknown error'})`);
@@ -771,14 +1081,16 @@ class WorkSpaceMonitor {
      * Shows a WorkSpace distraction notification.
      * Does NOT remove the tab.
      */
-    async enforceLayer2Block(tab, arrivedWithHomepageContext) {
+    async enforceLayer2Block(tab, arrivedWithHomepageContext, context = {}) {
+        if (!this.sessionActive || this.lifecycleState !== 'ACTIVE') return;
         if (!tab || !tab.id) return;
         if (this.processingTabs.has(tab.id)) {
-            console.log('[Layer2] Redirect already in progress');
+            console.log(`[Layer2][ENFORCEMENT_SKIPPED] tab=${tab.id} reason=REDIRECT_IN_PROGRESS`);
             return;
         }
         this.processingTabs.add(tab.id);
 
+        const navigationId = context.navigationId || `${tab.id}:${Date.now()}`;
         try {
             // Never read restore targets before the persisted ones have been loaded.
             await this.educationalRestoreTargetsReady;
@@ -788,13 +1100,14 @@ class WorkSpaceMonitor {
             }
             this.blockedCount++;
             this.lastBlockAt = Date.now();
+            this.persistActiveSessionRuntime();
 
             this.updateActionBadge();
 
-            const distractionUrl = tab.url;
-            const distractionVideoId = typeof extractYouTubeVideoId === 'function'
+            const distractionUrl = (tab && tab.url) || context.sourceUrl;
+            const distractionVideoId = context.sourceVideoId || (typeof extractYouTubeVideoId === 'function'
                 ? extractYouTubeVideoId(distractionUrl)
-                : undefined;
+                : undefined);
 
             // The only restore source for Layer 2: this tab's own educational target.
             const restoreTarget = this.educationalRestoreTargets.get(tab.id);
@@ -811,7 +1124,7 @@ class WorkSpaceMonitor {
             let fallbackReason = null;
             if (homepageContext) {
                 redirectTarget = LAYER2_FALLBACK_URL;
-                console.log(`[Layer2] Homepage context active for tab ${tab.id} → restoring to ${redirectTarget} (educational target ignored)`);
+                console.log(`[Layer2] Homepage context active for tab ${tab.id} → restoring to ${redirectTarget} (educational target ignored) nav=${navigationId}`);
             } else if (!restoreTarget) {
                 fallbackReason = 'NO_EDUCATIONAL_YOUTUBE_TARGET';
             } else if (!validated) {
@@ -825,7 +1138,7 @@ class WorkSpaceMonitor {
 
             if (fallbackReason) {
                 redirectTarget = LAYER2_FALLBACK_URL;
-                console.log(`[Layer2] No usable educational restore target for tab ${tab.id} (${fallbackReason}) → falling back to ${redirectTarget}`);
+                console.log(`[Layer2] No usable educational restore target for tab ${tab.id} (${fallbackReason}) → falling back to ${redirectTarget} nav=${navigationId}`);
                 this.reportLayer2Event({
                     event: 'ENFORCEMENT_SKIPPED',
                     video_id: distractionVideoId,
@@ -837,7 +1150,18 @@ class WorkSpaceMonitor {
             }
 
             // Canonical educational watch URL, or the YouTube homepage fallback.
-            console.log(`[Layer2] Redirect target: ${redirectTarget}`);
+            console.log(`[Layer2][RESTORE_TARGET_SELECTED] tab=${tab.id} video_id=${distractionVideoId} selected=${redirectTarget} reason=${fallbackReason || (homepageContext ? 'HOMEPAGE_CONTEXT' : 'EDUCATIONAL_TARGET')} nav=${navigationId}`);
+            this.reportLayer2Event({
+                event: 'RESTORE_TARGET_SELECTED',
+                video_id: distractionVideoId,
+                url: distractionUrl,
+                tab_id: tab.id,
+                target_url: redirectTarget,
+                reason: fallbackReason || (homepageContext ? 'HOMEPAGE_CONTEXT' : 'EDUCATIONAL_TARGET')
+            });
+
+            console.log(`[Layer2][ENFORCEMENT_STARTED] tab=${tab.id} video_id=${distractionVideoId} from=${distractionUrl} to=${redirectTarget} nav=${navigationId}`);
+            this.reportLayer2Event({ event: 'ENFORCEMENT_STARTED', action: 'REDIRECT', video_id: distractionVideoId, from_url: distractionUrl, target_url: redirectTarget, tab_id: tab.id });
 
             // Show Layer 2 distraction notification (custom message)
             this.showLayer2DistractionNotification();
@@ -852,10 +1176,35 @@ class WorkSpaceMonitor {
             });
 
             try {
-                console.log(`[Layer2] Redirecting tab ${tab.id} from ${tab.url} to ${redirectTarget}`);
+                console.log(`[Layer2] Redirecting tab ${tab.id} from ${distractionUrl} to ${redirectTarget} nav=${navigationId}`);
                 await chrome.tabs.update(tab.id, { url: redirectTarget });
-                console.log('[Layer2] Redirect completed');
-                // Report success ONLY after chrome.tabs.update() resolved
+                let resultingTab = null;
+                try {
+                    resultingTab = await chrome.tabs.get(tab.id);
+                } catch (verifyErr) {
+                    resultingTab = null;
+                }
+                const resultingUrl = resultingTab && resultingTab.url ? resultingTab.url : null;
+                const resultingVideoId = resultingUrl && typeof extractYouTubeVideoId === 'function'
+                    ? extractYouTubeVideoId(resultingUrl)
+                    : null;
+                const targetVideoId = typeof extractYouTubeVideoId === 'function'
+                    ? extractYouTubeVideoId(redirectTarget)
+                    : null;
+                const verified = resultingUrl && (
+                    resultingUrl === redirectTarget ||
+                    resultingUrl.startsWith(redirectTarget) ||
+                    (targetVideoId && resultingVideoId && targetVideoId === resultingVideoId) ||
+                    (redirectTarget === LAYER2_FALLBACK_URL && this.isYouTubeHomepageUrl(resultingUrl))
+                );
+                if (!verified) {
+                    const reason = `REDIRECT_VERIFY_FAILED:${resultingUrl || 'unknown'}`;
+                    console.log(`[Layer2][ENFORCEMENT_FAILED] tab=${tab.id} expected=${redirectTarget} actual=${resultingUrl} nav=${navigationId}`);
+                    this.reportLayer2Event({ event: 'ENFORCEMENT_FAILED', action: 'REDIRECT', video_id: distractionVideoId, from_url: distractionUrl, target_url: redirectTarget, tab_id: tab.id, reason, error: reason });
+                    return;
+                }
+                console.log(`[Layer2][ENFORCEMENT_SUCCESS] tab=${tab.id} video_id=${distractionVideoId} actual=${resultingUrl} nav=${navigationId}`);
+                // Report success ONLY after actual redirect destination is verified
                 this.reportLayer2Event({
                     event: 'ENFORCEMENT_SUCCESS',
                     action: 'REDIRECT',
@@ -973,75 +1322,77 @@ class WorkSpaceMonitor {
     setupMessageListeners() {
         chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             console.log('📨 Message received:', message);
-            
-            switch (message.type || message.action) {
+            const action = (message && (message.action || message.type)) || '';
+
+            const respond = (promise) => {
+                promise.then((result) => {
+                    try { sendResponse(result); } catch (e) {}
+                }).catch((error) => {
+                    try {
+                        sendResponse({
+                            success: false,
+                            error: error && error.message ? error.message : String(error),
+                            state: this.getPublicState()
+                        });
+                    } catch (e) {}
+                });
+                return true; // keep message channel open for async response
+            };
+
+            switch (action) {
                 case 'start_session':
                 case 'session_started':
-                    this.startSession();
-                    sendResponse({ success: true });
-                    break;
+                    return respond(this.enqueueLifecycleOperation(() => this.startSession()));
+                case 'stop_session':
                 case 'session_stopped':
-                    this.stopSession();
-                    sendResponse({ success: true });
-                    break;
-                case 'start_camera':
-                    // START CAMERA FROM WEBSITE BUTTON
-                    this.startCameraMonitoring().then(() => {
-                        sendResponse({ success: true });
-                    }).catch(() => {
-                        sendResponse({ success: false });
-                    });
-                    break;
-                case 'stop_camera':
-                    this.stopCameraMonitoring().then(() => {
-                        sendResponse({ success: true });
-                    }).catch(() => {
-                        sendResponse({ success: false });
-                    });
-                    break;
-                case 'start_session_with_camera':
-                    // START SESSION + CAMERA FROM WEBSITE
-                    this.startSession();
-                    this.startCameraMonitoring().then(() => {
-                        sendResponse({ success: true });
-                    }).catch(() => {
-                        sendResponse({ success: false });
-                    });
-                    break;
+                    return respond(this.enqueueLifecycleOperation(() => this.stopSession()));
                 case 'get_status':
-                    return {
-                        active: this.sessionActive,
-                        startTime: this.startTime,
-                        blockedCount: this.blockedCount,
-                        currentTab: this.currentTab,
-                        camera: this.getCameraStatus()
-                    };    
-                    break;
+                    return respond((async () => {
+                        await this.readinessPromise;
+                        return { success: true, state: this.getPublicState() };
+                    })());
+                case 'start_camera':
+                    return respond((async () => {
+                        await this.startCameraMonitoring();
+                        return { success: true, state: this.getPublicState() };
+                    })());
+                case 'stop_camera':
+                    return respond((async () => {
+                        await this.stopCameraMonitoring();
+                        return { success: true, state: this.getPublicState() };
+                    })());
+                case 'start_session_with_camera':
+                    return respond(this.enqueueLifecycleOperation(async () => {
+                        const start = await this.startSession();
+                        if (start && start.success) {
+                            try { await this.startCameraMonitoring(); } catch (e) {}
+                        }
+                        return { ...(start || {}), state: this.getPublicState() };
+                    }));
                 case 'check_tab':
                     this.checkCurrentTab();
-                    sendResponse({ success: true });
-                    break;
+                    sendResponse({ success: true, state: this.getPublicState() });
+                    return false;
                 case 'to_background':
-                    // Handle messages from dashboard
                     if (message.action === 'session_started') {
-                        this.startSession();
+                        return respond(this.enqueueLifecycleOperation(() => this.startSession()));
                     } else if (message.action === 'session_stopped') {
-                        this.stopSession();
+                        return respond(this.enqueueLifecycleOperation(() => this.stopSession()));
                     }
-                    sendResponse({ success: true });
-                    break;
+                    sendResponse({ success: true, state: this.getPublicState() });
+                    return false;
                 case 'blocked_tab':
-                    // Notify popup that a tab was blocked (for live UI feedback)
                     sendResponse({ success: true });
                     chrome.runtime.sendMessage({
                         type: 'tab_blocked',
                         hostname: message.hostname,
                         blockedCount: this.blockedCount
                     }).catch(() => {});
-                    break;
+                    return false;
                 default:
-                    console.log('🤷 Unknown message type:', message.type);
-                    sendResponse({ success: false, error: 'Unknown message type' });
+                    console.log('🤷 Unknown message type:', action);
+                    sendResponse({ success: false, error: 'Unknown message type', state: this.getPublicState() });
+                    return false;
             }
         });
     }
@@ -1076,7 +1427,7 @@ class WorkSpaceMonitor {
         // Listen for new tab creation
         chrome.tabs.onCreated.addListener(async (tab) => {
             console.log('🔄 New tab created:', tab.url);
-            if (tab.url && this.sessionActive) {
+            if (tab.url && this.sessionActive && this.lifecycleState === 'ACTIVE') {
                 this.handleTabChange(tab);
             }
         });
@@ -1095,7 +1446,7 @@ class WorkSpaceMonitor {
     }
 
     async handleTabChange(tab) {
-        if (!this.sessionActive) return;
+        if (!this.sessionActive || this.lifecycleState !== 'ACTIVE') return;
         if (!tab || !tab.url) return;
 
         this.currentTab = tab;
@@ -1337,6 +1688,7 @@ class WorkSpaceMonitor {
             // Update blocked count
             this.blockedCount++;
             this.lastBlockAt = Date.now();
+            this.persistActiveSessionRuntime();
             
             // METHOD 1: Redirect to the previous allowed/educational page.
             // NOTE: this older blockTab() path is not used by Layer 2 enforcement
@@ -1426,52 +1778,196 @@ class WorkSpaceMonitor {
         }
     }
 
+    async createBackendSession() {
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const timeoutId = controller ? setTimeout(() => controller.abort(), 8000) : null;
+        try {
+            const response = await fetch(`${BACKEND_BASE_URL}/session/start`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ subject: 'WorkSpace Focus Session', goal_minutes: 60 }),
+                signal: controller ? controller.signal : undefined
+            });
+            const text = await response.text();
+            let data = null;
+            try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
+            if (!response.ok) {
+                const detail = data && (data.detail || data.message) ? (data.detail || data.message) : `HTTP ${response.status}`;
+                throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
+            }
+            const session = data && data.data && data.data.session ? data.data.session : null;
+            if (!session || !session.id) {
+                throw new Error('Backend did not return a session ID');
+            }
+            return session;
+        } finally {
+            if (timeoutId) clearTimeout(timeoutId);
+        }
+    }
+
+    async endBackendSession(sessionId, snapshot) {
+        if (!sessionId) return { ok: true, skipped: true };
+        const scores = Array.isArray(snapshot.focusScores) && snapshot.focusScores.length > 0
+            ? snapshot.focusScores.map((n) => Math.max(0, Math.min(100, Number(n) || 0)))
+            : [0];
+        const average = snapshot.avgFocus != null
+            ? Math.max(0, Math.min(100, Number(snapshot.avgFocus) || 0))
+            : (scores.reduce((a, b) => a + b, 0) / scores.length);
+        const payload = {
+            session_id: sessionId,
+            average_focus: average,
+            scores,
+            timeline: Array.isArray(snapshot.timeline) ? snapshot.timeline : [],
+            sites: Array.isArray(snapshot.sites) ? snapshot.sites : []
+        };
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const timeoutId = controller ? setTimeout(() => controller.abort(), 8000) : null;
+        try {
+            const response = await fetch(`${BACKEND_BASE_URL}/session/${encodeURIComponent(sessionId)}/end`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+                signal: controller ? controller.signal : undefined
+            });
+            const text = await response.text();
+            let data = null;
+            try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
+            if (!response.ok) {
+                const detail = data && (data.detail || data.message) ? (data.detail || data.message) : `HTTP ${response.status}`;
+                throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
+            }
+            return { ok: true, data };
+        } finally {
+            if (timeoutId) clearTimeout(timeoutId);
+        }
+    }
+
     async startSession() {
         try {
+            if (this.sessionActive || this.lifecycleState === 'ACTIVE') {
+                return { success: true, alreadyActive: true, state: this.getPublicState() };
+            }
+            if (this.lifecycleState === 'STARTING') {
+                return { success: false, error: 'Session start already in progress', state: this.getPublicState() };
+            }
+            if (this.lifecycleState !== 'READY') {
+                await this.ensureWarmReady(false);
+                if (this.lifecycleState !== 'READY') {
+                    return { success: false, error: 'System is not ready to start', state: this.getPublicState() };
+                }
+            }
+
+            await this.setLifecycleState('STARTING', 'Starting session...', 'Creating backend session. Monitoring will activate after confirmation.');
+
+            const created = await this.createBackendSession();
+
+            // Activate prepared monitoring (lightweight; no warm-up rerun)
+            this.sessionActivationId += 1;
+            this.backendSessionId = created.id;
             this.sessionActive = true;
             this.startTime = Date.now();
             this.blockedCount = 0;
-            
-            // ONLY START SESSION - No auto-camera
-            console.log('🚀 Session started - Tab monitoring active');
-            console.log('📹 Camera will start only from website button');
-            
+            this.lastBlockAt = 0;
+            this.blockedSitesList = [];
+            this.focusScores = [];
+            this.postureScores = [];
+            this.processingTabs.clear();
+
+            await this.setLifecycleState('ACTIVE', 'Session active.', `Backend session ${created.id} created and monitoring activated.`);
+            await this.persistActiveSessionRuntime();
+            console.log(`🚀 Session activated with backend ID: ${created.id}`);
+            return { success: true, session: created, state: this.getPublicState() };
         } catch (error) {
-            console.log('❌ Failed to start session:', error);
+            console.log('❌ Failed to start session:', error && error.message);
+            this.sessionActive = false;
+            this.backendSessionId = null;
+            this.startTime = null;
+            const detail = error && error.message ? error.message : String(error);
+            const readinessOk = this.readiness && this.readiness.ok;
+            await this.setLifecycleState(
+                readinessOk ? 'READY' : 'DEGRADED',
+                readinessOk ? 'Ready to Start' : 'System not ready.',
+                `Failed to start session: ${detail}`
+            );
+            return { success: false, error: detail, state: this.getPublicState() };
         }
     }
 
     async stopSession() {
         try {
+            if (!this.sessionActive && this.lifecycleState !== 'ACTIVE') {
+                if (this.lifecycleState !== 'READY' && this.lifecycleState !== 'PREPARING' && this.lifecycleState !== 'DEGRADED' && this.lifecycleState !== 'ERROR') {
+                    const readinessOk = this.readiness && this.readiness.ok;
+                    await this.setLifecycleState(readinessOk ? 'READY' : 'DEGRADED', readinessOk ? 'Ready to Start' : 'System not ready.', '');
+                }
+                return { success: true, alreadyStopped: true, state: this.getPublicState() };
+            }
+
+            const sessionIdToEnd = this.backendSessionId;
+            const snapshot = {
+                focusScores: [...this.focusScores],
+                avgFocus: this.getAverageScore(this.focusScores),
+                timeline: [],
+                sites: (this.blockedSitesList || []).map((site) => ({ site }))
+            };
+
+            // Disable enforcement first and prevent new session events/enforcement.
+            this.sessionActivationId += 1;
             this.sessionActive = false;
-            
-            // Save session data before stopping
-            await this.saveSessionData();
-            
-            // Always stop camera when session ends
-            await this.stopCameraMonitoring();
-            
-            // Clear all timers
+            this.processingTabs.clear();
             this.blockingTimers.forEach(timer => clearTimeout(timer));
             this.blockingTimers.clear();
-            
             this.monitoringTimers.forEach(timer => clearTimeout(timer));
             this.monitoringTimers.clear();
-            
+
+            try { await this.stopCameraMonitoring(); } catch (e) {}
+
+            // Save local session summary for analytics (legacy local behavior)
+            await this.saveSessionDataLocal(sessionIdToEnd);
+
+            // End backend session using existing contract. Do not falsely mark ended on failure.
+            if (sessionIdToEnd) {
+                try {
+                    await this.endBackendSession(sessionIdToEnd, snapshot);
+                } catch (e) {
+                    const detail = e && e.message ? e.message : String(e);
+                    this.backendSessionId = sessionIdToEnd;
+                    await this.setLifecycleState('ERROR', 'Stop failed.', `Monitoring disabled, but backend session ${sessionIdToEnd} could not be ended: ${detail}`);
+                    return { success: false, error: detail, state: this.getPublicState() };
+                }
+            }
+
+            this.backendSessionId = null;
+            this.startTime = null;
+            this.blockedCount = 0;
+            this.focusScores = [];
+            this.postureScores = [];
+            this.blockedSitesList = [];
+
+            await this.clearActiveSessionRuntime();
+            const readinessOk = this.readiness && this.readiness.ok;
+            if (readinessOk) {
+                await this.setLifecycleState('READY', 'All systems ready.', 'Session ended. Ready to start a new session.');
+            } else {
+                await this.setLifecycleState('DEGRADED', 'System not ready.', this.lifecycleDetail || 'Dependencies are unavailable.');
+            }
+
             console.log('🛑 Session stopped');
-            console.log('📹 Camera monitoring stopped');
-            
+            return { success: true, state: this.getPublicState() };
         } catch (error) {
-            console.log('❌ Failed to stop session:', error);
+            console.log('❌ Failed to stop session:', error && error.message);
+            await this.setLifecycleState('ERROR', 'Stop failed.', error && error.message ? error.message : String(error));
+            return { success: false, error: error && error.message ? error.message : String(error), state: this.getPublicState() };
         }
     }
 
-    async saveSessionData() {
+    async saveSessionDataLocal(backendSessionId = null) {
         try {
             if (!this.startTime) return;
-            
+
             const sessionData = {
-                id: Date.now().toString(),
+                id: backendSessionId || Date.now().toString(),
+                backendSessionId: backendSessionId || this.backendSessionId || null,
                 date: new Date().toISOString(),
                 duration: Date.now() - this.startTime,
                 avgFocus: this.getAverageScore(this.focusScores),
@@ -1482,18 +1978,14 @@ class WorkSpaceMonitor {
                 postureScores: [...this.postureScores],
                 blockedSitesList: this.blockedSitesList || []
             };
-            
-            // Get existing session data
+
             const existingData = await this.getStoredSessionData();
             existingData.push(sessionData);
-            
-            // Save to localStorage (accessible by analytics dashboard)
             await this.saveToLocalStorage('workspaceSessionData', existingData);
-            
-            console.log('💾 Session data saved:', sessionData);
-            
+
+            console.log('💾 Local session data saved:', sessionData);
         } catch (error) {
-            console.log('❌ Failed to save session data:', error);
+            console.log('❌ Failed to save local session data:', error);
         }
     }
 

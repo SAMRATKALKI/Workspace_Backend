@@ -65,7 +65,7 @@ User Navigation in Chrome
 | Subsystem Name | Responsibility | Current Status | Canonical Entry Point | Main Files | Dependencies | Communication Method | Future Role |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Active Browser Extension** | Local domain blocking, YouTube URL interception, tab state tracking, UI popup | `ACTIVE` | [`manifest.json:27`](../browser-extension/manifest.json#L27) | [`background_simple.js`](../browser-extension/background_simple.js#L1), [`youtube_utils.js`](../browser-extension/youtube_utils.js#L1), [`popup_simple.js`](../browser-extension/popup_simple.js#L1) | Chrome Extension API (MV3) | Chrome runtime messages, HTTP POST to backend | Primary client runtime for student focus enforcement |
-| **FastAPI AI Backend** | Modular microservice API, Layer 2 classifier wrapper, session management | `ACTIVE` | [`ai-backend/app/main.py:183`](../ai-backend/app/main.py#L183) | [`main.py`](../ai-backend/app/main.py#L1), [`analyze_youtube.py`](../ai-backend/app/api/routes/analyze_youtube.py#L33), [`youtube_service.py`](../ai-backend/app/services/youtube_service.py#L84) | FastAPI, Pydantic, Uvicorn, Motor, Clerk | HTTP REST API (`http://localhost:8000`) | Central intelligence service for multimodal analytics |
+| **FastAPI AI Backend** | Modular microservice API, PostgreSQL persistence, session/event management, Layer 2 classifier wrapper, Phase F study-plan/timetable APIs | `ACTIVE` | [`ai-backend/app/main.py`](../ai-backend/app/main.py#L1) | [`main.py`](../ai-backend/app/main.py#L1), [`core/database.py`](../ai-backend/app/core/database.py#L1), [`api/routes/session.py`](../ai-backend/app/api/routes/session.py#L1), [`api/routes/study_plan.py`](../ai-backend/app/api/routes/study_plan.py#L1) | FastAPI, Pydantic, Uvicorn, SQLAlchemy Async, asyncpg, Alembic, Clerk | HTTP REST API (`http://localhost:8000`) + PostgreSQL | Central intelligence and persistence service (PostgreSQL sole system of record) |
 | **YouTube ML Classifier** | YouTube Data API v3 metadata/transcript gathering and Keras ANN inference | `ACTIVE` | [`model.py:22`](../Youtube-Video-Filter/model.py#L22) | [`model.py`](../Youtube-Video-Filter/model.py#L1), `video_filter.keras`, `column_transformer.joblib` | TensorFlow/Keras, NLTK, joblib, pandas | In-process Python invocation from `youtube_service.py` | Embedded machine learning classifier for video categorization |
 | **Biometrics & CV System** | MediaPipe FaceMesh EAR, gaze, head tilt, and screen OCR analysis | `STANDBY / NOT WIRED` | [`app/main.py:1`](../app/main.py#L1) | [`main.py`](../app/main.py#L1), [`face_service.py`](../app/services/face_service.py#L1), [`analyze_face.py`](../app/api/routes/analyze_face.py#L1) | MediaPipe, OpenCV, Structlog, Motor | Independent HTTP service | Multi-modal biometric student fatigue and attention tracker |
 | **Voice Assistant Prototype** | Speech-to-text and text-to-speech companion endpoints | `STANDBY / NOT WIRED` | [`backend/src/server.js:33`](../backend/src/server.js#L33) | [`server.js`](../backend/src/server.js#L1), `package.json` | Node.js, Express, Multer, Cors | Independent HTTP service (`http://localhost:4001`) | Voice coaching and verbal focus check-ins |
@@ -616,3 +616,74 @@ Verified against [`extractYouTubeVideoId()`](../browser-extension/youtube_utils.
    In Manifest V3, Chrome suspends inactive service workers after 30 seconds of idle time. In-memory Maps (`youtubeClassificationCache`, `previousAllowedPage`) are maintained while the browser session is active, but long idle periods re-instantiate the worker. Local storage persistence ([`saveSessionData()`](../browser-extension/background_simple.js#L1033)) provides durable cross-suspension session tracking.
 5. **No Source Code Refactoring Mandate:**
    This architecture document records the exact physical state of the codebase. Architectural redundancies or legacy artifacts (such as older unreferenced files or standalone endpoints) are documented truthfully according to their verified runtime status.
+
+---
+
+## 18. Phase F — Remaining Database Schemas (Implemented, Verified)
+
+**Status:** Implemented and verified on PostgreSQL (additive). **Alembic head:** `a1b2c3d4e5f6` (revises `5cdbd00134bf`). **Sole persistence layer:** PostgreSQL (`SQLAlchemy[asyncio]` + `asyncpg`, Alembic). Existing Phase A–D tables/behavior (`sessions`, `session_events`, `url_cache`, guest/session ownership contracts, legacy session `session_1793801022820`) preserved; **no FK added from `sessions.user_id` to `users`**.
+
+### 18.1 Tables, relationships, and constraints
+
+| Table | Purpose | Key fields | Constraints / relationships |
+|---|---|---|---|
+| `users` | Internal app identity linked to Clerk | `id UUID PK`, `clerk_user_id VARCHAR(255) NOT NULL`, `created_at/updated_at TIMESTAMPTZ`, `is_active BOOLEAN DEFAULT true` | `UNIQUE(clerk_user_id)`; indexed. Clerk `sub` is identity source; internal PK is UUID (not Clerk ID). |
+| `user_profiles` | Personal profile (1:1) | `id`, `user_id FK users`, `full_name`, `age INT NULL`, `age_recorded_at`, `photo_url` (URL/ref, no Base64), timestamps | `UNIQUE(user_id)`, `FK ON DELETE CASCADE`, `CHECK age IS NULL OR age >= 0`. |
+| `academic_profiles` | Academic profile (1:1) | `id`, `user_id FK users`, `college/course/academic_year/exam_target/custom_exam_target/current_study_hours_band` (nullable), timestamps | `UNIQUE(user_id)`, `FK ON DELETE CASCADE`. |
+| `study_goals` | One current mutable goal per user (no history) | `id`, `user_id FK users`, `target_daily_minutes INT NOT NULL`, `preferred_study_time`, `primary_motivation`, `custom_motivation`, timestamps | `UNIQUE(user_id)`, `FK ON DELETE CASCADE`, `CHECK target_daily_minutes > 0`. Upsert/update semantics in service layer. |
+| `study_plan_templates` | Reusable template grid (max 5/user) | `id`, `user_id FK users`, `name`, timestamps | `FK ON DELETE CASCADE`; indexed `user_id`. Max 5 enforced transactionally with user-row lock (`FOR UPDATE`) + count. No daily task data. |
+| `timetable_columns` | Template columns/structure | `id`, `template_id FK templates`, `column_key`, `label`, `position INT`, `config JSONB NULL` | `FK ON DELETE CASCADE`; indexed `template_id`. Supports add/delete/reorder/rename/config. |
+| `daily_study_plans` | Date-specific plan (independent copy) | `id`, `user_id FK users`, `template_id FK templates NULL`, `plan_date DATE`, `columns_snapshot JSONB`, timestamps | `UNIQUE(user_id, plan_date)`, `FK user ON DELETE CASCADE`, `FK template ON DELETE SET NULL`; indexed `user_id`,`plan_date`,`template_id`. Template edits/deletes never mutate existing daily plans. |
+| `daily_study_plan_entries` | Daily plan rows/task-cell data | `id`, `daily_plan_id FK daily_study_plans`, `entry_type`, `start_time/end_time` (text), `cells JSONB NOT NULL`, `position INT` | `FK ON DELETE CASCADE`; indexed `daily_plan_id`. Entries independent per plan. |
+| `devices` | Registered installations | `id`, `user_id FK users`, `device_identifier` (secure random, global unique), `device_name/type`, `status`, `last_seen_at/revoked_at`, timestamps | `UNIQUE(device_identifier)` global, `FK ON DELETE CASCADE`; indexed. No fingerprints/predictable IDs; no silent cross-account transfer. |
+| `pairing_codes` | Secure pairing (no HTTP endpoints in Phase F) | `id`, `user_id FK users`, `device_id FK devices NULL`, `code_hash`, `expires_at`, `consumed_at NULL`, `created_at` | `FK user ON DELETE CASCADE`, `FK device ON DELETE SET NULL`; indexed. Raw codes never stored/logged; hashed (SHA-256 of high-entropy code). |
+
+**Migration:** `ai-backend/migrations/versions/a1b2c3d4e5f6_phase_f_remaining_database_schemas.py` (additive upgrade/downgrade verified).
+
+### 18.2 Repositories and services (implemented)
+
+- `app/repositories/user_repository.py`: `UserRepository`, `UserProfileRepository`, `AcademicProfileRepository`, `StudyGoalRepository` (get/create/get-or-create/for-update, 1:1 and goal upsert helpers).
+- `app/repositories/study_plan_repository.py`: `StudyPlanTemplateRepository`, `DailyStudyPlanRepository` (template/column CRUD helpers, daily plan create/get/replace-entries, `delete_plans_older_than`, `retention_cutoff`).
+- `app/repositories/device_repository.py`: `DeviceRepository`, `PairingCodeRepository` (global identifier lookup, active-code `SELECT ... FOR UPDATE` for atomic redemption).
+- `app/services/user_service.py`: resolve/create internal user from verified Clerk `sub`.
+- `app/services/study_plan_service.py`: template CRUD with transactional 5-limit (user lock + count), daily plan create-from-template (copies `columns_snapshot`, independent entries), ownership checks, update/get, `RetentionService.cleanup_daily_plans_rolling_7_days` (explicit maintenance, idempotent).
+- `app/services/device_service.py`: secure `device_identifier` generation/registration, global-uniqueness conflict handling (no silent transfer), revocation persistence.
+- `app/services/pairing_service.py`: cryptographically secure code generation, hash-only persistence, atomic single-use redemption with row lock/expiry/ownership checks; no HTTP endpoints.
+
+### 18.3 Timetable API (approved minimal contract, implemented)
+
+Authenticated (verified Clerk `sub`) and ownership-enforced; client `user_id` never trusted. Routes: `app/api/routes/study_plan.py`, schemas: `app/schemas/study_plan.py`, registered in `app/main.py`.
+
+| Method | Endpoint | Contract |
+|---|---|---|
+| POST | `/study-plans/templates` | Create template `{name, columns[]}` (max 5/user, 409 on limit). |
+| GET | `/study-plans/templates` | List owner templates. |
+| GET | `/study-plans/templates/{template_id}` | Retrieve owner template + columns. |
+| PATCH | `/study-plans/templates/{template_id}` | Update name/columns (replaces structure); does not mutate existing daily plans. |
+| DELETE | `/study-plans/templates/{template_id}` | Delete template; existing daily plans remain (`template_id` set NULL). |
+| POST | `/study-plans/daily` | Create daily plan `{plan_date (YYYY-MM-DD), template_id?, entries[]}`; copies template `columns_snapshot` if provided; 409 if plan exists for user/date. |
+| GET | `/study-plans/daily?date=YYYY-MM-DD` | Retrieve owner plan for date. |
+| PATCH | `/study-plans/daily/{plan_id}` | Update daily plan entries (independent). |
+
+Errors: 400 validation/invalid IDs, 401 missing/invalid auth, 404 not found/not owned, 409 uniqueness/limit conflicts.
+
+### 18.4 Rolling 7-day retention (UTC)
+
+- **Policy:** keep `plan_date >= today_utc - 6 days`; delete `daily_study_plans` where `plan_date < today_utc - 6 days` (entries cascade). Templates and Phase A–D tables untouched. Idempotent, transactional.
+- **Implementation:** `RetentionService.cleanup_daily_plans_rolling_7_days(session, today_utc=None)` in `app/services/study_plan_service.py` (explicit maintenance operation; **no scheduler/background worker; not run on startup**).
+- **Invocation:** call explicitly from a controlled maintenance/admin task or future approved scheduler hook, passing `AsyncSession` (and optional `today_utc` for deterministic ops/testing).
+
+### 18.5 Security and ownership
+
+- Authenticated ownership via verified Clerk identity; internal user resolved/created by `clerk_user_id` for timetable flows.
+- `device_identifier`: cryptographically random (`secrets`), globally unique; registration rejects cross-account conflicts (no silent transfer). No device-management HTTP endpoints in Phase F.
+- Pairing codes: raw code never persisted/logged; hash-only storage; expiry enforced; atomic single-use redemption (`FOR UPDATE` + consumed timestamp) prevents replay/concurrency double-redeem; cross-user redemption rejected. No pairing HTTP endpoints, no speculative rate-limiting infra.
+
+### 18.6 Verification (executed)
+
+- Phase F PostgreSQL integration tests: `ai-backend/tests/test_phase_f_schemas.py` (**10 passed**, real DB, test-created records cleaned up; includes concurrency/boundary/retention/isolation checks). Migration downgrade/upgrade `a1b2c3d4e5f6 <-> 5cdbd00134bf` verified.
+- Full `ai-backend` suite: `python -m pytest -q` → **98 passed, 15 warnings** (includes existing Phase A–D/regression suites and root tests; warnings are pre-existing Pydantic deprecations/test-return warnings).
+
+### 18.7 Deferred (not implemented)
+
+No speculative HTTP APIs for onboarding/user profiles/academic profiles/study goals/devices/pairing; no pairing rate-limiting infrastructure; no scheduler/worker for retention; no changes to Layer 1/Layer 2/session/event/URL-cache behavior. Study-goal “current mutable” semantics implemented as approved (single row per user).

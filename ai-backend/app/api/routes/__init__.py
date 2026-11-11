@@ -9,4 +9,5 @@ from . import (
     intelligent_assistant,
     session,
     debug_layer2,
-)
+    study_plan,
+)

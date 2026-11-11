@@ -32,9 +32,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.core.config import get_settings
 from app.core.database import (
-    close_database_connection,
+    check_postgresql_connectivity,
     close_postgresql_connection,
-    create_indexes,
 )
 from app.core.errors import setup_error_handlers
 from app.core.rate_limiting import RateLimitMiddleware
@@ -50,6 +49,7 @@ from app.api.routes import (
     session,
     metrics,
     debug_layer2,
+    study_plan,
 )
 
 # Configure logging
@@ -69,19 +69,29 @@ async def lifespan(app: FastAPI):
     """
     # Startup
     logger.info("🚀 Starting WorkSpace AI Backend...")
-    
+
+    # PostgreSQL connectivity probe (system of record). Uses existing async
+    # engine + SELECT 1. Decision: do NOT fail-fast startup on PG probe
+    # failure. Rationale: hard-failing here would take down the whole
+    # process even when the DB is only temporarily unreachable.
+    # Instead, log clearly and rely on /health/detailed (real query) to report
+    # PostgreSQL readiness as 503 until connectivity is restored.
+    pg_ok, _ = await check_postgresql_connectivity()
+    if pg_ok:
+        logger.info("✅ PostgreSQL connectivity verified (startup probe)")
+    else:
+        logger.error(
+            "❌ PostgreSQL startup probe failed; application will start but "
+            "PostgreSQL-dependent operations and /health/detailed readiness "
+            "will report unhealthy until connectivity is restored."
+        )
+
     try:
-        # Initialize database indexes
-        await create_indexes()
-        logger.info("✅ Database initialization completed")
-        
-        # Log configuration
         settings = get_settings()
         logger.info(f"🔧 Configuration loaded - Debug: {settings.debug}")
         logger.info(f"🌐 CORS origins: {settings.allowed_origins}")
-        
     except Exception as e:
-        logger.error(f"❌ Startup failed: {e}")
+        logger.error(f"❌ Startup configuration logging failed: {e}")
         raise
     
     yield
@@ -94,11 +104,7 @@ async def lifespan(app: FastAPI):
         logger.info("✅ PostgreSQL shutdown completed")
     except Exception as e:
         logger.error(f"❌ PostgreSQL shutdown error: {e}")
-    try:
-        await close_database_connection()
-        logger.info("✅ Shutdown completed")
-    except Exception as e:
-        logger.error(f"❌ Shutdown error: {e}")
+    logger.info("✅ Shutdown completed")
 
 
 # Create FastAPI application
@@ -164,6 +170,9 @@ def setup_routes():
     
     # Session management routes
     app.include_router(session.router)
+
+    # Study plan / timetable routes (Phase F)
+    app.include_router(study_plan.router)
 
     # Layer 2 diagnostic event logging (terminal visibility only — no decisions)
     app.include_router(debug_layer2.router)

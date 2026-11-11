@@ -6,14 +6,17 @@ user attention and concentration levels.
 """
 
 import logging
+from typing import Any, Dict, Optional, Tuple
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.routes.session import resolve_session_caller
+from app.core.database import get_db
 from app.models.requests import FocusAnalyzeRequest
 from app.models.responses import FocusAnalysisResponse
 from app.services.focus_service import FocusService
 from app.services.session_service import SessionService
-from app.core.auth import get_optional_user
-from app.core.database import get_db
 
 logger = logging.getLogger(__name__)
 
@@ -23,52 +26,55 @@ router = APIRouter(prefix="/analyze", tags=["Analysis"])
 @router.post("/focus", response_model=FocusAnalysisResponse)
 async def analyze_focus(
     request: FocusAnalyzeRequest,
-    current_user=Depends(get_optional_user),
+    caller: Tuple[Optional[Dict[str, Any]], bool] = Depends(resolve_session_caller),
     session: AsyncSession = Depends(get_db),
 ):
-    """
-    Analyze user focus from video frame data.
-    
-    Args:
-        request: Focus analysis request with base64 frame data
-        current_user: Optional authenticated user
-        
-    Returns:
-        FocusAnalysisResponse: Analysis results with focus metrics
-        
-    Raises:
-        HTTPException: If analysis fails or input is invalid
+    """Analyze user focus from video frame data.
+
+    Event persistence (when ``session_id`` is provided) enforces the Phase A
+    session ownership contract via ``record_event_validated``. Authorization/
+    validation rejections (401/403/404) are not swallowed. DB persistence
+    failures are logged and do not fail a valid analysis response.
     """
     try:
-        logger.debug(f"👁️ Focus analysis request for user: {request.user_id}")
-        
-        # Perform focus analysis
+        logger.debug("👁️ Focus analysis request")
+
         result = await FocusService.analyze_focus(request.frame_data)
-        
-        # Record event if session exists
-        if request.session_id and request.user_id:
+
+        if request.session_id:
+            claims, clerk_configured = caller
             try:
-                await SessionService.record_event(
+                await SessionService.record_event_validated(
                     session_id=request.session_id,
-                    user_id=request.user_id,
                     event_type="focus_analysis",
                     content_type=result.content_type,
                     distraction_score=result.distraction_score,
+                    claims=claims,
+                    clerk_configured=clerk_configured,
                     focus_score=result.focus_score,
                     fatigue_score=result.fatigue_score,
-                    session=session
+                    session=session,
                 )
-            except Exception as e:
-                logger.warning(f"⚠️ Failed to record focus analysis event: {e}")
-        
+            except HTTPException:
+                raise
+            except (RuntimeError, Exception) as e:
+                logger.error(
+                    "❌ Focus analysis succeeded but event persistence failed "
+                    "(session_id=%s, event_type=focus_analysis): %s",
+                    request.session_id,
+                    e,
+                )
+
         return FocusAnalysisResponse(
             success=True,
             analysis_type="focus",
             user_id=request.user_id,
             session_id=request.session_id,
-            result=result
+            result=result,
         )
-        
+
+    except HTTPException:
+        raise
     except ValueError as e:
         logger.warning(f"⚠️ Invalid focus analysis request: {e}")
         raise HTTPException(status_code=400, detail=str(e))

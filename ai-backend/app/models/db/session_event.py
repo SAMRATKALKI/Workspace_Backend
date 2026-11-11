@@ -1,8 +1,7 @@
 """
 PostgreSQL ORM model for the WorkSpace `session_events` table.
 
-Maps the current MongoDB `events` persistence contract (WorkSpace Phase 2.3
-audit) onto a PostgreSQL relational model.
+PostgreSQL ORM model for the WorkSpace `session_events` table.
 
 Design decisions (Phase 2.4 — model design only):
 

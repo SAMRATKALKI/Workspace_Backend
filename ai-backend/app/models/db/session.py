@@ -1,8 +1,7 @@
 """
 PostgreSQL ORM model for the WorkSpace `sessions` table.
 
-Maps the current MongoDB `sessions` persistence contract (WorkSpace Phase 2.3
-audit) onto a PostgreSQL relational model.
+PostgreSQL ORM model for the WorkSpace `sessions` table.
 
 Design decisions (Phase 2.4 — model design only):
 

@@ -1,23 +1,6 @@
 version: '3.8'
 
 services:
-  # MongoDB Database
-  mongodb:
-    image: mongo:5.0
-    container_name: workspace-mongodb
-    restart: unless-stopped
-    environment:
-      MONGO_INITDB_ROOT_USERNAME: admin
-      MONGO_INITDB_ROOT_PASSWORD: password
-      MONGO_INITDB_DATABASE: workspace_ai
-    ports:
-      - "27017:27017"
-    volumes:
-      - mongodb_data:/data/db
-      - ./scripts/init-mongo.js:/docker-entrypoint-initdb.d/init-mongo.js:ro
-    networks:
-      - workspace-network
-
   # Redis for caching (optional)
   redis:
     image: redis:7-alpine
@@ -40,7 +23,6 @@ services:
     restart: unless-stopped
     environment:
       - DEBUG=false
-      - MONGODB_URL=mongodb://admin:password@mongodb:27017/workspace_ai?authSource=admin
       - REDIS_URL=redis://redis:6379
       - ENABLE_RATE_LIMITING=true
       - ENABLE_METRICS=true
@@ -51,7 +33,6 @@ services:
       - ./logs:/app/logs
       - ./uploads:/app/uploads
     depends_on:
-      - mongodb
       - redis
     networks:
       - workspace-network
@@ -103,7 +84,6 @@ services:
       - monitoring
 
 volumes:
-  mongodb_data:
   redis_data:
   prometheus_data:
   grafana_data:

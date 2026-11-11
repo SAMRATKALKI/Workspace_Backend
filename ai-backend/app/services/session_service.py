@@ -4,15 +4,15 @@ Session management service.
 This module handles session lifecycle management, persisting session data
 to PostgreSQL through the session repository and session event repository.
 
-The MongoDB-backed implementation was migrated during the Day 2
-repository-layer task; the MongoDB infrastructure itself remains intact
-for unmigrated subsystems.
+PostgreSQL is the sole persistence layer.
 """
 
 import logging
+import uuid
 from typing import Any, Dict, List, Optional
 from datetime import datetime, timezone
 
+from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.db.session import Session as SessionRecord
@@ -25,6 +25,17 @@ logger = logging.getLogger(__name__)
 
 class SessionService:
     """Service for session management and persistence."""
+
+    @staticmethod
+    def generate_session_id() -> str:
+        """Generate a cryptographically secure session ID.
+
+        Returns:
+            Session ID in format ``session_<uuid4hex>`` using uuid4.
+            This makes guest session IDs unguessable (bearer capability),
+            while the ``session_`` prefix preserves contract compatibility.
+        """
+        return f"session_{uuid.uuid4().hex}"
 
     @staticmethod
     def _to_session_data(session: SessionRecord) -> SessionData:
@@ -52,6 +63,32 @@ class SessionService:
         )
 
     @staticmethod
+    def check_session_access(
+        session_user_id: str,
+        claims: Optional[Dict[str, Any]],
+        clerk_configured: bool,
+    ) -> None:
+        """Enforce session ownership per Phase A contract.
+
+        Centralized here so event recording and session routes share identical
+        authorization semantics. Uses HTTPException (401/403) for API callers.
+        """
+        if claims is not None:
+            caller_id = claims.get("sub")
+            if session_user_id != caller_id:
+                raise HTTPException(status_code=403, detail="Access denied")
+            return
+
+        if session_user_id != "guest":
+            if clerk_configured:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Invalid or missing authentication token",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            raise HTTPException(status_code=403, detail="Access denied")
+
+    @staticmethod
     async def create_session(
         subject: str,
         user_id: str,
@@ -77,7 +114,7 @@ class SessionService:
             if not user_id:
                 raise ValueError("User ID cannot be empty")
 
-            session_id = f"session_{int(datetime.now(timezone.utc).timestamp() * 1000)}"
+            session_id = SessionService.generate_session_id()
             start_time = datetime.now(timezone.utc)
 
             session_record = await SessionRepository.create(
@@ -95,6 +132,7 @@ class SessionService:
         except ValueError:
             raise
         except Exception as e:
+            await session.rollback()
             logger.error(f"❌ Failed to create session: {e}")
             raise RuntimeError(f"Session creation failed: {str(e)}")
 
@@ -177,6 +215,7 @@ class SessionService:
         except ValueError:
             raise
         except Exception as e:
+            await session.rollback()
             logger.error(f"❌ Failed to update session: {e}")
             raise RuntimeError(f"Session update failed: {str(e)}")
 
@@ -232,6 +271,72 @@ class SessionService:
             raise RuntimeError(f"Active sessions retrieval failed: {str(e)}")
 
     @staticmethod
+    async def record_event_validated(
+        session_id: str,
+        event_type: str,
+        content_type: str,
+        distraction_score: float,
+        *,
+        claims: Optional[Dict[str, Any]],
+        clerk_configured: bool,
+        focus_score: Optional[float] = None,
+        fatigue_score: Optional[float] = None,
+        session: AsyncSession,
+    ) -> bool:
+        """Validate session ownership (Phase A contract) then persist an event.
+
+        Resolves the canonical event owner from the target session record after
+        ownership validation; client-supplied user IDs must not be used for
+        ownership or persistence decisions.
+
+        Raises:
+            HTTPException(400): missing/invalid session_id (validation)
+            HTTPException(401): invalid/missing auth when required by contract
+            HTTPException(403): ownership denied
+            HTTPException(404): target session does not exist
+            ValueError: invalid event field values
+            RuntimeError: persistence failure (rolled back)
+        """
+        try:
+            if not session_id:
+                raise HTTPException(status_code=400, detail="Session ID cannot be empty")
+            if not all([event_type, content_type]):
+                raise ValueError("Required fields cannot be empty")
+
+            session_record = await SessionRepository.get_by_id(session, session_id)
+            if session_record is None:
+                raise HTTPException(status_code=404, detail="Session not found")
+
+            SessionService.check_session_access(
+                session_record.user_id, claims, clerk_configured
+            )
+
+            await SessionEventRepository.create(
+                session,
+                session_id=session_id,
+                user_id=session_record.user_id,
+                event_type=event_type,
+                content_type=content_type,
+                distraction_score=float(distraction_score),
+                focus_score=float(focus_score) if focus_score is not None else None,
+                fatigue_score=float(fatigue_score) if fatigue_score is not None else None,
+                timestamp=datetime.now(timezone.utc),
+            )
+            await session.commit()
+
+            logger.debug(f"📊 Event recorded: {event_type} for session {session_id}")
+            return True
+
+        except HTTPException:
+            raise
+        except ValueError:
+            raise
+        except Exception as e:
+            await session.rollback()
+            logger.error(f"❌ Failed to record event for session {session_id}: {e}")
+            raise RuntimeError(f"Event recording failed: {str(e)}")
+
+    @staticmethod
     async def record_event(
         session_id: str,
         user_id: str,
@@ -243,27 +348,16 @@ class SessionService:
         *,
         session: AsyncSession,
     ) -> bool:
-        """
-        Record an event for analytics and tracking.
+        """Persist an event (low-level). Callers must not bypass ownership checks.
 
-        Args:
-            session_id: Session identifier
-            user_id: User identifier
-            event_type: Type of event (screen_analysis, tab_analysis, etc.)
-            content_type: Content classification
-            distraction_score: Distraction score
-            focus_score: Optional focus score
-            fatigue_score: Optional fatigue score
-            session: SQLAlchemy async session from the FastAPI dependency
-
-        Returns:
-            bool: True if event was recorded successfully
+        Prefer ``record_event_validated`` for API request paths so Phase A
+        session ownership is enforced consistently.
         """
         try:
             if not all([session_id, user_id, event_type, content_type]):
                 raise ValueError("Required fields cannot be empty")
 
-            session_event_record = await SessionEventRepository.create(
+            await SessionEventRepository.create(
                 session,
                 session_id=session_id,
                 user_id=user_id,
@@ -282,5 +376,6 @@ class SessionService:
         except ValueError:
             raise
         except Exception as e:
+            await session.rollback()
             logger.error(f"❌ Failed to record event: {e}")
             raise RuntimeError(f"Event recording failed: {str(e)}")

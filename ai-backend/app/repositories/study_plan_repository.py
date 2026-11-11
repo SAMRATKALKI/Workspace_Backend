@@ -1,0 +1,168 @@
+"""PostgreSQL repository for study plan templates and daily study plans."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import date, timedelta
+from typing import List, Optional
+
+from sqlalchemy import delete, func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.models.db.daily_study_plan import DailyStudyPlan, DailyStudyPlanEntry
+from app.models.db.study_plan_template import StudyPlanTemplate, TimetableColumn
+
+
+class StudyPlanTemplateRepository:
+    @staticmethod
+    async def count_by_user(session: AsyncSession, user_id: uuid.UUID) -> int:
+        res = await session.execute(
+            select(func.count()).select_from(StudyPlanTemplate).where(
+                StudyPlanTemplate.user_id == user_id
+            )
+        )
+        return int(res.scalar_one())
+
+    @staticmethod
+    async def create(
+        session: AsyncSession, user_id: uuid.UUID, name: str
+    ) -> StudyPlanTemplate:
+        tpl = StudyPlanTemplate(user_id=user_id, name=name)
+        session.add(tpl)
+        await session.flush()
+        return tpl
+
+    @staticmethod
+    async def list_by_user(
+        session: AsyncSession, user_id: uuid.UUID
+    ) -> List[StudyPlanTemplate]:
+        res = await session.execute(
+            select(StudyPlanTemplate)
+            .where(StudyPlanTemplate.user_id == user_id)
+            .options(selectinload(StudyPlanTemplate.columns))
+            .order_by(StudyPlanTemplate.created_at.asc())
+        )
+        return list(res.scalars().all())
+
+    @staticmethod
+    async def get_by_id(
+        session: AsyncSession, template_id: uuid.UUID
+    ) -> Optional[StudyPlanTemplate]:
+        res = await session.execute(
+            select(StudyPlanTemplate)
+            .where(StudyPlanTemplate.id == template_id)
+            .options(selectinload(StudyPlanTemplate.columns))
+        )
+        return res.scalar_one_or_none()
+
+    @staticmethod
+    async def delete(session: AsyncSession, template: StudyPlanTemplate) -> None:
+        # Avoid lazy-loading relationships in async context; DB cascade handles children.
+        await session.execute(
+            delete(StudyPlanTemplate).where(StudyPlanTemplate.id == template.id)
+        )
+        await session.flush()
+
+    @staticmethod
+    async def replace_columns(
+        session: AsyncSession, template: StudyPlanTemplate, columns: list[dict]
+    ) -> None:
+        # Delete existing columns without relying on lazy-loaded relationship collection.
+        await session.execute(
+            delete(TimetableColumn).where(TimetableColumn.template_id == template.id)
+        )
+        await session.flush()
+        for c in columns:
+            session.add(
+                TimetableColumn(
+                    template_id=template.id,
+                    column_key=str(c.get("column_key") or c.get("key") or f"col_{c.get('position', 0)}"),
+                    label=str(c.get("label") or "Column"),
+                    position=int(c.get("position", 0)),
+                    config=c.get("config"),
+                )
+            )
+        await session.flush()
+
+
+class DailyStudyPlanRepository:
+    @staticmethod
+    async def get_by_user_and_date(
+        session: AsyncSession, user_id: uuid.UUID, plan_date: date
+    ) -> Optional[DailyStudyPlan]:
+        res = await session.execute(
+            select(DailyStudyPlan)
+            .where(
+                DailyStudyPlan.user_id == user_id,
+                DailyStudyPlan.plan_date == plan_date,
+            )
+            .options(selectinload(DailyStudyPlan.entries))
+        )
+        return res.scalar_one_or_none()
+
+    @staticmethod
+    async def get_by_id(
+        session: AsyncSession, plan_id: uuid.UUID
+    ) -> Optional[DailyStudyPlan]:
+        res = await session.execute(
+            select(DailyStudyPlan)
+            .where(DailyStudyPlan.id == plan_id)
+            .options(selectinload(DailyStudyPlan.entries))
+        )
+        return res.scalar_one_or_none()
+
+    @staticmethod
+    async def create(
+        session: AsyncSession,
+        *,
+        user_id: uuid.UUID,
+        plan_date: date,
+        template_id: Optional[uuid.UUID],
+        columns_snapshot: Optional[list],
+    ) -> DailyStudyPlan:
+        plan = DailyStudyPlan(
+            user_id=user_id,
+            plan_date=plan_date,
+            template_id=template_id,
+            columns_snapshot=columns_snapshot,
+        )
+        session.add(plan)
+        await session.flush()
+        return plan
+
+    @staticmethod
+    async def replace_entries(
+        session: AsyncSession, plan: DailyStudyPlan, entries: list[dict]
+    ) -> None:
+        await session.execute(
+            delete(DailyStudyPlanEntry).where(DailyStudyPlanEntry.daily_plan_id == plan.id)
+        )
+        await session.flush()
+        for e in entries:
+            session.add(
+                DailyStudyPlanEntry(
+                    daily_plan_id=plan.id,
+                    entry_type=e.get("entry_type"),
+                    start_time=e.get("start_time"),
+                    end_time=e.get("end_time"),
+                    cells=e.get("cells") or {},
+                    position=int(e.get("position", 0)),
+                )
+            )
+        await session.flush()
+
+    @staticmethod
+    async def delete_plans_older_than(
+        session: AsyncSession, cutoff_date: date
+    ) -> int:
+        """Delete daily plans with plan_date < cutoff_date (entries cascade). Idempotent."""
+        res = await session.execute(
+            delete(DailyStudyPlan).where(DailyStudyPlan.plan_date < cutoff_date)
+        )
+        return int(res.rowcount or 0)
+
+    @staticmethod
+    def retention_cutoff(today_utc: date) -> date:
+        """Keep today and previous 6 days => delete where plan_date < today - 6."""
+        return today_utc - timedelta(days=6)

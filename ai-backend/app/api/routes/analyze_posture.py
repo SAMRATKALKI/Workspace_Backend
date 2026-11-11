@@ -6,14 +6,17 @@ physical positioning and providing ergonomic recommendations.
 """
 
 import logging
+from typing import Any, Dict, Optional, Tuple
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.routes.session import resolve_session_caller
+from app.core.database import get_db
 from app.models.requests import PostureAnalyzeRequest
 from app.models.responses import PostureAnalysisResponse
 from app.services.posture_service import PostureService
 from app.services.session_service import SessionService
-from app.core.auth import get_optional_user
-from app.core.database import get_db
 
 logger = logging.getLogger(__name__)
 
@@ -23,59 +26,56 @@ router = APIRouter(prefix="/analyze", tags=["Analysis"])
 @router.post("/posture", response_model=PostureAnalysisResponse)
 async def analyze_posture(
     request: PostureAnalyzeRequest,
-    current_user=Depends(get_optional_user),
+    caller: Tuple[Optional[Dict[str, Any]], bool] = Depends(resolve_session_caller),
     session: AsyncSession = Depends(get_db),
 ):
-    """
-    Analyze user posture from video frame data.
-    
-    Args:
-        request: Posture analysis request with base64 frame data
-        current_user: Optional authenticated user
-        
-    Returns:
-        PostureAnalysisResponse: Analysis results with posture status and recommendations
-        
-    Raises:
-        HTTPException: If analysis fails or input is invalid
+    """Analyze user posture from video frame data.
+
+    Event persistence (when ``session_id`` is provided) enforces the Phase A
+    session ownership contract via ``record_event_validated``. Authorization/
+    validation rejections (401/403/404) are not swallowed. DB persistence
+    failures are logged and do not fail a valid analysis response.
     """
     try:
-        logger.debug(f"🪑 Posture analysis request for user: {request.user_id}")
-        
-        # Perform posture analysis
+        logger.debug("🪑 Posture analysis request")
+
         result = await PostureService.analyze_posture(request.frame_data)
-        
-        # Record event if session exists (posture doesn't have traditional scores)
-        if request.session_id and request.user_id:
+
+        if request.session_id:
+            posture_distraction_map = {"good": 10.0, "ok": 30.0, "poor": 70.0}
+            distraction_score = posture_distraction_map.get(result.posture_status, 50.0)
+            claims, clerk_configured = caller
             try:
-                # Map posture status to distraction score for consistency
-                posture_distraction_map = {
-                    "good": 10.0,
-                    "ok": 30.0,
-                    "poor": 70.0
-                }
-                distraction_score = posture_distraction_map.get(result.posture_status, 50.0)
-                
-                await SessionService.record_event(
+                await SessionService.record_event_validated(
                     session_id=request.session_id,
-                    user_id=request.user_id,
                     event_type="posture_analysis",
-                    content_type="neutral",  # Posture doesn't classify content
+                    content_type="neutral",
                     distraction_score=distraction_score,
+                    claims=claims,
+                    clerk_configured=clerk_configured,
                     focus_score=max(0, 100 - distraction_score),
-                    session=session
+                    session=session,
                 )
-            except Exception as e:
-                logger.warning(f"⚠️ Failed to record posture analysis event: {e}")
-        
+            except HTTPException:
+                raise
+            except (RuntimeError, Exception) as e:
+                logger.error(
+                    "❌ Posture analysis succeeded but event persistence failed "
+                    "(session_id=%s, event_type=posture_analysis): %s",
+                    request.session_id,
+                    e,
+                )
+
         return PostureAnalysisResponse(
             success=True,
             analysis_type="posture",
             user_id=request.user_id,
             session_id=request.session_id,
-            result=result
+            result=result,
         )
-        
+
+    except HTTPException:
+        raise
     except ValueError as e:
         logger.warning(f"⚠️ Invalid posture analysis request: {e}")
         raise HTTPException(status_code=400, detail=str(e))

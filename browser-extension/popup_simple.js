@@ -1,19 +1,29 @@
-// Simple popup for WorkSpace AI Tab Monitor
+// Popup controller for WorkSpace AI Tab Monitor (warm-ready lifecycle)
 class PopupController {
     constructor() {
-        this.sessionActive = false;
-        this.startTime = null;
-        this.blockedCount = 0;
+        this.state = {
+            lifecycleState: 'PREPARING',
+            message: 'Initializing background systems.',
+            detail: '',
+            readiness: null,
+            session: {
+                active: false,
+                backendSessionId: null,
+                startTime: null,
+                blockedCount: 0
+            }
+        };
         this.lastBlocked = null;
+        this.timerInterval = null;
 
         this.init();
     }
 
     init() {
         this.bindEvents();
-        this.updateUI();
-        this.checkSessionStatus();
-        this.listenForBlocks();
+        this.listenForUpdates();
+        this.refreshStatus();
+        this.timerInterval = setInterval(() => this.render(), 1000);
     }
 
     bindEvents() {
@@ -21,24 +31,93 @@ class PopupController {
         document.getElementById('stopBtn').addEventListener('click', () => this.stopSession());
     }
 
-    /**
-     * Listen for real-time "tab blocked" messages from the background script
-     * so the popup UI updates immediately when a distraction is removed.
-     */
-    listenForBlocks() {
+    listenForUpdates() {
         chrome.runtime.onMessage.addListener((message) => {
-            if (message && message.type === 'tab_blocked') {
-                this.blockedCount = message.blockedCount || this.blockedCount + 1;
-                this.lastBlocked = message.hostname;
-                this.updateUI();
+            if (!message) return;
+            if (message.type === 'tab_blocked') {
+                if (typeof message.blockedCount === 'number') {
+                    this.state.session.blockedCount = message.blockedCount;
+                } else {
+                    this.state.session.blockedCount = (this.state.session.blockedCount || 0) + 1;
+                }
+                this.lastBlocked = message.hostname || this.lastBlocked;
+                this.render();
                 this.flashStatus();
+            } else if (message.type === 'lifecycle_state_changed' && message.state) {
+                this.applyState(message.state);
             }
         });
     }
 
-    /**
-     * Brief visual flash on the status pill to make the block obvious.
-     */
+    async refreshStatus() {
+        try {
+            const response = await chrome.runtime.sendMessage({ action: 'get_status' });
+            if (response && response.success && response.state) {
+                this.applyState(response.state);
+            } else if (response && response.state) {
+                this.applyState(response.state);
+            } else {
+                this.applyState({
+                    lifecycleState: 'ERROR',
+                    message: 'Unable to read background state',
+                    detail: 'Popup could not get an authoritative status from the background controller.'
+                });
+            }
+        } catch (error) {
+            this.applyState({
+                lifecycleState: 'ERROR',
+                message: 'Unable to read background state',
+                detail: error && error.message ? error.message : String(error)
+            });
+        }
+    }
+
+    applyState(state) {
+        // Merge authoritative state from background
+        this.state = {
+            ...this.state,
+            ...state,
+            readiness: state.readiness || this.state.readiness || null,
+            session: {
+                ...this.state.session,
+                ...(state.session || {})
+            }
+        };
+        this.render();
+    }
+
+    async startSession() {
+        const btn = document.getElementById('startBtn');
+        btn.disabled = true;
+        try {
+            const response = await chrome.runtime.sendMessage({ action: 'start_session' });
+            if (response && response.state) {
+                this.applyState(response.state);
+            } else if (response && !response.success) {
+                await this.refreshStatus();
+            } else {
+                await this.refreshStatus();
+            }
+        } catch (error) {
+            await this.refreshStatus();
+        }
+    }
+
+    async stopSession() {
+        const btn = document.getElementById('stopBtn');
+        btn.disabled = true;
+        try {
+            const response = await chrome.runtime.sendMessage({ action: 'stop_session' });
+            if (response && response.state) {
+                this.applyState(response.state);
+            } else {
+                await this.refreshStatus();
+            }
+        } catch (error) {
+            await this.refreshStatus();
+        }
+    }
+
     flashStatus() {
         const statusEl = document.getElementById('sessionStatus');
         if (!statusEl) return;
@@ -49,119 +128,61 @@ class PopupController {
         }, 1200);
     }
 
-    async checkSessionStatus() {
-        try {
-            const response = await chrome.runtime.sendMessage({
-                action: 'get_status'
-            });
-            
-            if (response && response.active) {
-                this.sessionActive = true;
-                this.startTime = response.startTime;
-                this.blockedCount = response.blockedCount || 0;
-                this.updateUI();
-            }
-        } catch (error) {
-            console.log('Failed to get session status:', error);
-        }
+    formatDuration(startTime) {
+        if (!startTime) return '0:00';
+        const duration = Math.max(0, Date.now() - startTime);
+        const minutes = Math.floor(duration / 60000);
+        const seconds = Math.floor((duration % 60000) / 1000);
+        return `${minutes}:${seconds.toString().padStart(2, '0')}`;
     }
 
-    async startSession() {
-        try {
-            const response = await chrome.runtime.sendMessage({
-                action: 'start_session'  // Start session without camera
-            });
-            
-            if (response && response.success) {
-                this.sessionActive = true;
-                this.startTime = Date.now();
-                this.blockedCount = 0;
-                this.updateUI();
-                
-                console.log('✅ Session started');
-            } else {
-                console.log('❌ Failed to start session:', response);
-            }
-            
-        } catch (error) {
-            console.log('❌ Error starting session:', error);
-        }
-    }
-
-    async stopSession() {
-        try {
-            const response = await chrome.runtime.sendMessage({
-                action: 'stop_session'
-            });
-            
-            if (response.success) {
-                this.sessionActive = false;
-                this.startTime = null;
-                if (this.updateInterval) {
-                    clearInterval(this.updateInterval);
-                }
-                this.updateUI();
-            }
-        } catch (error) {
-            console.log('Failed to stop session:', error);
-        }
-    }
-
-    updateUI() {
+    render() {
+        const { lifecycleState, message, detail, session } = this.state;
+        const statusEl = document.getElementById('sessionStatus');
+        const detailEl = document.getElementById('statusDetail');
         const startBtn = document.getElementById('startBtn');
         const stopBtn = document.getElementById('stopBtn');
-        const statusEl = document.getElementById('sessionStatus');
         const blockedCountEl = document.getElementById('blockedCount');
         const sessionTimeEl = document.getElementById('sessionTime');
         const currentSiteEl = document.getElementById('currentSite');
+        const sessionIdEl = document.getElementById('sessionId');
 
-        if (this.sessionActive) {
-            startBtn.disabled = true;
-            stopBtn.disabled = false;
-            statusEl.textContent = 'Session Active';
-            statusEl.className = 'status active';
-        } else {
-            startBtn.disabled = false;
-            stopBtn.disabled = true;
-            statusEl.textContent = 'Session Inactive';
-            statusEl.className = 'status inactive';
-        }
+        const labels = {
+            PREPARING: 'Preparing...',
+            READY: 'Ready to Start',
+            STARTING: 'Starting...',
+            ACTIVE: 'Session Active',
+            ERROR: 'Error',
+            DEGRADED: 'Degraded'
+        };
+        const classes = {
+            PREPARING: 'status preparing',
+            READY: 'status ready',
+            STARTING: 'status starting',
+            ACTIVE: 'status active',
+            ERROR: 'status error',
+            DEGRADED: 'status degraded'
+        };
 
-        blockedCountEl.textContent = this.blockedCount;
+        statusEl.textContent = labels[lifecycleState] || lifecycleState || 'Unknown';
+        statusEl.className = classes[lifecycleState] || 'status inactive';
+        detailEl.textContent = detail || message || '';
+
+        const canStart = lifecycleState === 'READY';
+        const canStop = lifecycleState === 'ACTIVE';
+        startBtn.disabled = !canStart;
+        stopBtn.disabled = !canStop;
+
+        blockedCountEl.textContent = session && typeof session.blockedCount === 'number' ? session.blockedCount : 0;
+        sessionTimeEl.textContent = this.formatDuration(session && session.startTime ? session.startTime : null);
+        sessionIdEl.textContent = session && session.backendSessionId ? session.backendSessionId : '-';
 
         if (this.lastBlocked) {
             currentSiteEl.textContent = 'Blocked: ' + this.lastBlocked;
-        }
-
-        if (this.startTime) {
-            const duration = Date.now() - this.startTime;
-            const minutes = Math.floor(duration / 60000);
-            const seconds = Math.floor((duration % 60000) / 1000);
-            sessionTimeEl.textContent = `${minutes}:${seconds.toString().padStart(2, '0')}`;
+        } else if (session && session.active) {
+            currentSiteEl.textContent = 'Monitoring active';
         } else {
-            sessionTimeEl.textContent = '0:00';
-        }
-    }
-
-    updateTimer() {
-        if (this.sessionActive && this.startTime) {
-            const duration = Date.now() - this.startTime;
-            const minutes = Math.floor(duration / 60000);
-            const seconds = Math.floor((duration % 60000) / 1000);
-            document.getElementById('sessionTime').textContent = `${minutes}:${seconds.toString().padStart(2, '0')}`;
-        }
-    }
-
-    async getCurrentTab() {
-        try {
-            const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-            if (tabs && tabs.length > 0) {
-                const tab = tabs[0];
-                const url = new URL(tab.url);
-                document.getElementById('currentSite').textContent = url.hostname;
-            }
-        } catch (error) {
-            document.getElementById('currentSite').textContent = 'Unknown';
+            currentSiteEl.textContent = '-';
         }
     }
 }

@@ -1,17 +1,9 @@
 """
 Database configuration and connection management.
 
-This module handles MongoDB connections using Motor (async driver)
-and provides database dependency injection for FastAPI.
-
-It also exposes the PostgreSQL infrastructure (SQLAlchemy async engine,
-async session factory and FastAPI dependency) used by the upcoming
-PostgreSQL-backed repositories/services during the database migration.
-
-The MongoDB and PostgreSQL connection paths are intentionally kept separate:
-
-    get_database()
-        -> MongoDB database (Motor / AsyncIOMotorClient)
+PostgreSQL is the sole persistence layer. This module exposes the SQLAlchemy
+async engine, the async session factory, and the FastAPI dependency used by
+all repositories/services:
 
     get_db()
         -> PostgreSQL AsyncSession (SQLAlchemy / asyncpg)
@@ -20,7 +12,6 @@ The MongoDB and PostgreSQL connection paths are intentionally kept separate:
 import logging
 from typing import AsyncGenerator, Optional
 
-from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -30,10 +21,6 @@ from sqlalchemy.ext.asyncio import (
 from .config import get_settings
 
 logger = logging.getLogger(__name__)
-
-# Global database client and instance
-_motor_client: AsyncIOMotorClient = None
-_database: AsyncIOMotorDatabase = None
 
 # Global PostgreSQL async engine and async session factory
 _async_engine: Optional[AsyncEngine] = None
@@ -117,12 +104,49 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
         await async_session.close()
 
 
+async def check_postgresql_connectivity(timeout_seconds: float = 5.0) -> tuple[bool, str | None]:
+    """
+    Verify PostgreSQL connectivity with a lightweight real query.
+
+    Uses the existing SQLAlchemy async engine (no separate stack). Returns
+    (ok, error_detail). error_detail is a non-sensitive summary (no credentials).
+    """
+    import asyncio
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from .config import get_settings
+
+    try:
+        settings = get_settings()
+        if not settings.database_url:
+            return False, "unavailable"
+        # Use a dedicated short-lived engine for the probe to avoid
+        # cross-event-loop pooled-connection issues (e.g. asyncio.run in tests).
+        engine = create_async_engine(settings.database_url, pool_pre_ping=True)
+    except Exception as e:
+        logger.error("❌ PostgreSQL connectivity check: engine/config unavailable (%s)", type(e).__name__)
+        return False, "unavailable"
+
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            async with engine.connect() as conn:
+                await conn.execute(text("SELECT 1"))
+        return True, None
+    except Exception as e:
+        logger.error("❌ PostgreSQL connectivity check failed (%s)", type(e).__name__)
+        return False, "unreachable"
+    finally:
+        try:
+            await engine.dispose()
+        except Exception:
+            pass
+
+
 async def close_postgresql_connection() -> None:
     """
     Dispose the SQLAlchemy async engine (PostgreSQL cleanup).
 
-    Called during application shutdown. The existing MongoDB cleanup
-    (close_database_connection) remains fully independent.
+    Called during application shutdown.
     """
     global _async_engine, _async_session_factory
 
@@ -132,151 +156,3 @@ async def close_postgresql_connection() -> None:
         _async_session_factory = None
         logger.info("🔌 PostgreSQL connection closed")
 
-
-async def get_database() -> AsyncIOMotorDatabase:
-    """
-    Get database instance using dependency injection pattern.
-    
-    Returns:
-        AsyncIOMotorDatabase: MongoDB database instance
-        
-    Raises:
-        ConnectionError: If database connection fails
-    """
-    global _database
-    
-    if _database is None:
-        settings = get_settings()
-        
-        # Skip MongoDB if URL is empty (demo mode)
-        if not settings.mongodb_url or settings.mongodb_url.strip() == "":
-            logger.info("🔧 Running in demo mode without MongoDB")
-            # Create a mock database-like object
-            class MockDatabase:
-                def __getitem__(self, name):
-                    return MockCollection()
-            
-            class MockCollection:
-                async def insert_one(self, data):
-                    logger.info(f"📝 Mock insert: {data}")
-                    return type('MockResult', (), {'inserted_id': 'mock_id'})()
-                
-                async def find(self, filter=None):
-                    logger.info(f"📋 Mock find: {filter}")
-                    return []
-                
-                async def aggregate(self, pipeline):
-                    logger.info(f"📊 Mock aggregate: {pipeline}")
-                    return []
-                
-                async def create_index(self, index_spec, **kwargs):
-                    logger.info(f"🔍 Mock create_index: {index_spec}")
-                    return type('MockResult', (), {})()
-                
-                async def create_indexes(self, index_specs):
-                    logger.info(f"🔍 Mock create_indexes: {index_specs}")
-                    return type('MockResult', (), {})()
-                
-                async def find_one(self, filter=None):
-                    logger.info(f"📋 Mock find_one: {filter}")
-                    return None
-                
-                async def update_one(self, filter, update, upsert=False):
-                    logger.info(f"📝 Mock update_one: {filter}")
-                    return type('MockUpdateResult', (), {'modified_count': 1, 'matched_count': 1, 'upserted_id': None})()
-                
-                async def delete_one(self, filter):
-                    logger.info(f"🗑️ Mock delete_one: {filter}")
-                    return type('MockDeleteResult', (), {'deleted_count': 1})()
-            
-            _database = MockDatabase()
-            return _database
-        
-        try:
-            # Create client with connection pooling
-            client = AsyncIOMotorClient(
-                settings.mongodb_url,
-                maxPoolSize=10,
-                minPoolSize=1,
-                serverSelectionTimeoutMS=5000,
-                connectTimeoutMS=5000,
-            )
-            
-            # Test connection
-            await client.admin.command('ping')
-            
-            _database = client[settings.mongodb_db_name]
-            logger.info(f"✅ Connected to MongoDB: {settings.mongodb_db_name}")
-            
-        except Exception as e:
-            logger.error(f"❌ Failed to connect to MongoDB: {e}")
-            raise ConnectionError(f"Database connection failed: {e}")
-    
-    return _database
-
-
-async def get_collection(collection_name: str):
-    """
-    Get a specific collection from the database.
-    
-    Args:
-        collection_name: Name of the collection
-        
-    Returns:
-        Collection: MongoDB collection instance
-    """
-    db = await get_database()
-    return db[collection_name]
-
-
-# Collection names constants
-class Collections:
-    """MongoDB collection names."""
-    SESSIONS = "sessions"
-    EVENTS = "events"
-    URL_CACHE = "url_cache"
-
-
-async def create_indexes():
-    """
-    Create database indexes for optimal performance.
-    
-    This should be called during application startup.
-    """
-    try:
-        db = await get_database()
-        
-        # Sessions indexes
-        await db[Collections.SESSIONS].create_index("user_id")
-        await db[Collections.SESSIONS].create_index("status")
-        await db[Collections.SESSIONS].create_index("start_time")
-        
-        # Events indexes
-        await db[Collections.EVENTS].create_index("user_id")
-        await db[Collections.EVENTS].create_index("session_id")
-        await db[Collections.EVENTS].create_index("timestamp")
-        await db[Collections.EVENTS].create_index([("user_id", 1), ("timestamp", -1)])
-        
-        # URL cache indexes with TTL
-        await db[Collections.URL_CACHE].create_index(
-            "expires_at", 
-            expireAfterSeconds=0
-        )
-        await db[Collections.URL_CACHE].create_index("url", unique=True)
-        
-        logger.info("✅ Database indexes created successfully")
-        
-    except Exception as e:
-        logger.error(f"❌ Failed to create database indexes: {e}")
-        raise
-
-
-async def close_database_connection():
-    """Close the database connection."""
-    global _motor_client, _database
-    
-    if _motor_client:
-        _motor_client.close()
-        _motor_client = None
-        _database = None
-        logger.info("🔌 Database connection closed")

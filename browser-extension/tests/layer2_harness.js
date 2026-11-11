@@ -135,9 +135,16 @@ async function bootWorker(store, backendResults, opts = {}) {
     // Capture (but do not send) diagnostic events.
     monitor.reportLayer2Event = (e) => reported.push({ ...e });
 
-    // Wait for init()'s restore-then-listen to finish.
+    // Wait for init()'s restore/readiness work to settle enough for deterministic tests.
     await monitor.educationalRestoreTargetsReady;
+    if (monitor.readinessPromise) {
+        try { await monitor.readinessPromise; } catch (e) {}
+    }
     await new Promise((r) => setTimeout(r, 0));
+    // Layer 2 enforcement tests assume an already-active monitoring session.
+    monitor.sessionActive = true;
+    monitor.lifecycleState = 'ACTIVE';
+    monitor.backendSessionId = monitor.backendSessionId || 'test-session';
 
     return {
         monitor,
