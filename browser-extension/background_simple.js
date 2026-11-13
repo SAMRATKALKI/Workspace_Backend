@@ -1778,6 +1778,37 @@ class WorkSpaceMonitor {
         }
     }
 
+    async evaluateExistingTabsAfterActivation(activationId) {
+        if (activationId !== this.sessionActivationId || !this.sessionActive || this.lifecycleState !== 'ACTIVE') {
+            return;
+        }
+
+        let tabs = [];
+        try {
+            tabs = await chrome.tabs.query({});
+        } catch (error) {
+            console.log('[WorkSpace] Failed to query existing tabs after activation:', error && error.message ? error.message : error);
+            return;
+        }
+
+        const evaluations = (tabs || []).map(async (tab) => {
+            try {
+                if (activationId !== this.sessionActivationId || !this.sessionActive || this.lifecycleState !== 'ACTIVE') {
+                    return;
+                }
+                if (!tab || !tab.id || !tab.url) {
+                    return;
+                }
+                // Reuse the existing production enforcement/classification path.
+                await this.handleTabChange(tab);
+            } catch (error) {
+                console.log(`[WorkSpace] Existing tab evaluation failed for tab ${tab && tab.id}:`, error && error.message ? error.message : error);
+            }
+        });
+
+        await Promise.allSettled(evaluations);
+    }
+
     async createBackendSession() {
         const controller = typeof AbortController === 'function' ? new AbortController() : null;
         const timeoutId = controller ? setTimeout(() => controller.abort(), 8000) : null;
@@ -1876,6 +1907,11 @@ class WorkSpaceMonitor {
             await this.setLifecycleState('ACTIVE', 'Session active.', `Backend session ${created.id} created and monitoring activated.`);
             await this.persistActiveSessionRuntime();
             console.log(`🚀 Session activated with backend ID: ${created.id}`);
+
+            // Evaluate tabs that were already open before activation using existing production handlers.
+            // This runs only after backend session creation succeeded and lifecycle is ACTIVE.
+            await this.evaluateExistingTabsAfterActivation(this.sessionActivationId);
+
             return { success: true, session: created, state: this.getPublicState() };
         } catch (error) {
             console.log('❌ Failed to start session:', error && error.message);

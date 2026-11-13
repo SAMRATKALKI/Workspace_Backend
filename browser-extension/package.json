@@ -1,0 +1,13 @@
+{
+  "name": "workspace-browser-extension-tests",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Test tooling for WorkSpace browser extension (VM + Playwright E2E)",
+  "scripts": {
+    "test:e2e": "playwright test",
+    "test:e2e:headed": "playwright test --headed"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.52.0"
+  }
+}
