@@ -94,7 +94,7 @@ class PopupController {
     const on = (el, fn) => { if (el) el.addEventListener('click', fn); };
     on(this.els.openSignInBtn, () => this.openWebAuth('signIn'));
     on(this.els.openSignUpBtn, () => this.openWebAuth('signUp'));
-    on(this.els.continueOnboardingBtn, () => this.openWebPage('/modules/onboarding/pages/onboarding.html', { fallback: '/' }));
+    on(this.els.continueOnboardingBtn, () => this.openWebPage('/', { fallback: '/' }));
     on(this.els.openDashboardBtn, () => this.openWebPage('/modules/dashboard/pages/dashboard.html'));
     on(this.els.openTimetableBtn, () => this.openWebPage('/modules/timetable/pages/timetable.html'));
     on(this.els.signOutBtnIncomplete, () => this.signOut());

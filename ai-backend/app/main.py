@@ -50,6 +50,7 @@ from app.api.routes import (
     metrics,
     debug_layer2,
     study_plan,
+    profile,
 )
 
 # Configure logging
@@ -172,6 +173,9 @@ def setup_routes():
 
     # Study plan / timetable routes (Phase F)
     app.include_router(study_plan.router)
+
+    # Profile/onboarding routes (Phase 5)
+    app.include_router(profile.router)
 
     # Layer 2 diagnostic event logging (terminal visibility only — no decisions)
     # Disabled by default outside debug/development-style configuration.

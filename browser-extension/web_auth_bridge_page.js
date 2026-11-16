@@ -17,7 +17,23 @@
     const session = clerk.session || null;
 
     let onboardingComplete = false;
-    try { onboardingComplete = !!localStorage.getItem('ws_profile'); } catch {}
+    try {
+      const statusRaw = localStorage.getItem('ws_profile_status_cache');
+      if (statusRaw) {
+        const st = JSON.parse(statusRaw);
+        if (st && (st.source === 'backend' || st.onboardingComplete !== undefined || st.profileComplete !== undefined)) {
+          onboardingComplete = !!(st.onboardingComplete ?? st.profileComplete);
+        }
+      }
+      if (!onboardingComplete) {
+        const flag = localStorage.getItem('ws_profile_complete');
+        if (flag === '1') onboardingComplete = true;
+        else if (flag === '0') onboardingComplete = false;
+        else onboardingComplete = !!localStorage.getItem('ws_profile'); // legacy fallback
+      }
+    } catch {
+      try { onboardingComplete = !!localStorage.getItem('ws_profile'); } catch {}
+    }
 
     if (!user || !session) {
       return { available: true, authenticated: false, user: null, onboardingComplete: false, token: null, sessionId: null };
