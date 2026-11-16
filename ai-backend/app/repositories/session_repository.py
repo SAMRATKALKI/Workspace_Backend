@@ -94,3 +94,13 @@ class SessionRepository:
             select(Session).where(Session.status == "active").order_by(Session.start_time.desc())
         )
         return list(result.scalars().all())
+
+    @staticmethod
+    async def get_active_by_user(session: AsyncSession, user_id: str) -> List[Session]:
+        """Get active sessions for a specific user, newest first."""
+        result = await session.execute(
+            select(Session)
+            .where(Session.status == "active", Session.user_id == user_id)
+            .order_by(Session.start_time.desc())
+        )
+        return list(result.scalars().all())

@@ -132,20 +132,19 @@ def setup_middleware():
         app.add_middleware(RateLimitMiddleware)
         logger.info("🚫 Rate limiting middleware enabled")
     
-    # CORS middleware
+    # CORS middleware (explicit origins only; no wildcard/regex broad matching)
     if settings.enable_cors:
         app.add_middleware(
             CORSMiddleware,
             allow_origins=settings.allowed_origins,
-            allow_origin_regex=r"https://.*\.vercel\.app|chrome-extension://.*",
             allow_credentials=True,
             allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH", "HEAD"],
-            allow_headers=["*"],
-            expose_headers=["*"],
+            allow_headers=["Content-Type", "Authorization", "X-Requested-With", "Accept", "Origin"],
+            expose_headers=["Content-Type"],
             max_age=3600,
         )
-        
-        logger.info(f"🌐 CORS configured with {len(settings.allowed_origins)} origins + regex patterns")
+
+        logger.info(f"🌐 CORS configured with {len(settings.allowed_origins)} explicit origins")
     
     # Error handlers
     setup_error_handlers(app)
@@ -175,7 +174,13 @@ def setup_routes():
     app.include_router(study_plan.router)
 
     # Layer 2 diagnostic event logging (terminal visibility only — no decisions)
-    app.include_router(debug_layer2.router)
+    # Disabled by default outside debug/development-style configuration.
+    settings = get_settings()
+    if settings.debug or settings.enable_debug_layer2_endpoint:
+        app.include_router(debug_layer2.router)
+        logger.info("🪲 Debug Layer 2 endpoint enabled")
+    else:
+        logger.info("🪲 Debug Layer 2 endpoint disabled")
     
     # Metrics routes (only if enabled)
     if get_settings().enable_metrics:

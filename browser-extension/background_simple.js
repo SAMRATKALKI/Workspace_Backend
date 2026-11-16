@@ -3,6 +3,11 @@ try {
 } catch (e) {
     console.warn('[WorkSpace] importScripts(youtube_utils.js) failed or not in worker context:', e);
 }
+try {
+    importScripts('clerk-auth.bundle.js');
+} catch (e) {
+    console.warn('[WorkSpace] importScripts(clerk-auth.bundle.js) failed (auth bundle not built/available):', e);
+}
 
 // Layer 2: chrome.storage.session key holding the per-tab educational YouTube restore targets.
 // Stored as { [tabId]: { videoId, url, updatedAt } }.
@@ -86,6 +91,22 @@ class WorkSpaceMonitor {
         
         // Session tracking
         this.blockedSitesList = [];
+
+        // Extension auth state (Synced from web app / Clerk extension client when available)
+        this.extensionAuth = {
+            status: 'unknown', // unknown | unauthenticated | authenticated
+            onboardingComplete: false,
+            user: null,
+            sessionId: null,
+            token: null,
+            tokenUpdatedAt: 0,
+            source: null,
+        };
+        try {
+            if (globalThis.WorkSpaceClerkAuth && typeof globalThis.WorkSpaceClerkAuth.init === 'function') {
+                globalThis.WorkSpaceClerkAuth.init().catch((e) => console.warn('[WorkSpace] Clerk auth init failed:', e && e.message));
+            }
+        } catch (e) {}
 
         // Layer 1: Deterministic domain classification (local, no AI, no backend)
         this.blockedDomains = new Set([
@@ -1044,7 +1065,7 @@ class WorkSpaceMonitor {
      */
     async classifyYouTubeWithBackend(videoId) {
         try {
-            const response = await fetch('http://localhost:8000/analyze/youtube', {
+            const response = await this.fetchBackend('http://localhost:8000/analyze/youtube', {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json'
@@ -1271,6 +1292,147 @@ class WorkSpaceMonitor {
 
     // ---- end Layer 2 ----
 
+    async refreshAuthFromWebTabs() {
+        try {
+            const tabs = await chrome.tabs.query({ url: ['http://localhost:3000/*', 'http://127.0.0.1:3000/*'] });
+            for (const tab of (tabs || [])) {
+                if (!tab || !tab.id) continue;
+                try {
+                    const resp = await chrome.tabs.sendMessage(tab.id, { type: 'ws_get_web_auth_snapshot' });
+                    if (resp && resp.ok && resp.snapshot && resp.snapshot.available) {
+                        const snap = resp.snapshot;
+                        await this.updateExtensionAuthState({
+                            status: snap.authenticated ? 'authenticated' : 'unauthenticated',
+                            onboardingComplete: !!snap.onboardingComplete,
+                            user: snap.user || null,
+                            sessionId: snap.sessionId || null,
+                            token: snap.token || null,
+                            source: 'web-bridge-pull',
+                        }, true);
+                        return this.getPublicAuthState();
+                    }
+                } catch (e) {}
+            }
+        } catch (e) {}
+        return this.getPublicAuthState();
+    }
+
+    async getExtensionAuthToken(forceRefresh = false) {
+        try {
+            if (!forceRefresh && this.extensionAuth && this.extensionAuth.token && (Date.now() - (this.extensionAuth.tokenUpdatedAt || 0)) < 30000) {
+                return this.extensionAuth.token;
+            }
+
+            if (globalThis.WorkSpaceClerkAuth && typeof globalThis.WorkSpaceClerkAuth.getToken === 'function') {
+                try {
+                    if (typeof globalThis.WorkSpaceClerkAuth.init === 'function') {
+                        await globalThis.WorkSpaceClerkAuth.init();
+                    }
+                    const token = await globalThis.WorkSpaceClerkAuth.getToken();
+                    if (token) {
+                        this.extensionAuth.token = token;
+                        this.extensionAuth.tokenUpdatedAt = Date.now();
+                        this.extensionAuth.status = 'authenticated';
+                        return token;
+                    }
+                } catch (e) {
+                    // fall through to bridge/cache
+                }
+            }
+
+            try {
+                const tabs = await chrome.tabs.query({ url: ['http://localhost:3000/*', 'http://127.0.0.1:3000/*'] });
+                for (const tab of (tabs || [])) {
+                    if (!tab || !tab.id) continue;
+                    try {
+                        const resp = await chrome.tabs.sendMessage(tab.id, { type: 'ws_get_web_auth_token' });
+                        if (resp && resp.ok && resp.token) {
+                            this.extensionAuth.token = resp.token;
+                            this.extensionAuth.tokenUpdatedAt = Date.now();
+                            if (resp.authenticated) this.extensionAuth.status = 'authenticated';
+                            return resp.token;
+                        }
+                    } catch (e) {}
+                }
+            } catch (e) {}
+
+            return this.extensionAuth && this.extensionAuth.token ? this.extensionAuth.token : null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    async fetchBackend(input, init = {}, options = {}) {
+        const attachAuth = options.attachAuth !== false;
+        const headers = new Headers((init && init.headers) || undefined);
+        if (attachAuth && !headers.has('Authorization')) {
+            const token = await this.getExtensionAuthToken(false);
+            if (token) headers.set('Authorization', `Bearer ${token}`);
+        }
+        return fetch(input, { ...init, headers });
+    }
+
+    async updateExtensionAuthState(auth, persist = true) {
+        const normalized = auth && auth.status === 'authenticated'
+            ? {
+                status: 'authenticated',
+                onboardingComplete: !!auth.onboardingComplete,
+                user: auth.user || null,
+                sessionId: auth.sessionId || null,
+                token: auth.token || this.extensionAuth.token || null,
+                tokenUpdatedAt: auth.token ? Date.now() : (this.extensionAuth.tokenUpdatedAt || 0),
+                source: auth.source || 'web-bridge',
+            }
+            : {
+                status: auth && auth.status === 'unknown' ? 'unknown' : 'unauthenticated',
+                onboardingComplete: false,
+                user: null,
+                sessionId: null,
+                token: null,
+                tokenUpdatedAt: 0,
+                source: auth && auth.source || null,
+            };
+        this.extensionAuth = { ...this.extensionAuth, ...normalized };
+
+        if (persist) {
+            try {
+                await chrome.storage.local.set({
+                    wsExtensionAuthState: {
+                        status: this.extensionAuth.status === 'authenticated' ? 'authenticated' : 'unauthenticated',
+                        onboardingComplete: !!this.extensionAuth.onboardingComplete,
+                        user: this.extensionAuth.user || null,
+                        sessionId: this.extensionAuth.sessionId || null,
+                        updatedAt: Date.now(),
+                        source: this.extensionAuth.source || null,
+                    }
+                });
+            } catch (e) {}
+        }
+
+        try {
+            chrome.runtime.sendMessage({
+                type: 'auth_state_update',
+                auth: {
+                    status: this.extensionAuth.status === 'authenticated' ? 'authenticated' : 'unauthenticated',
+                    onboardingComplete: !!this.extensionAuth.onboardingComplete,
+                    user: this.extensionAuth.user || null,
+                    sessionId: this.extensionAuth.sessionId || null,
+                    updatedAt: Date.now(),
+                }
+            }).catch(() => {});
+        } catch (e) {}
+    }
+
+    getPublicAuthState() {
+        return {
+            status: this.extensionAuth && this.extensionAuth.status === 'authenticated' ? 'authenticated' : (this.extensionAuth && this.extensionAuth.status === 'unknown' ? 'loading' : 'unauthenticated'),
+            onboardingComplete: !!(this.extensionAuth && this.extensionAuth.onboardingComplete),
+            user: this.extensionAuth && this.extensionAuth.user ? this.extensionAuth.user : null,
+            sessionId: this.extensionAuth && this.extensionAuth.sessionId ? this.extensionAuth.sessionId : null,
+            updatedAt: Date.now(),
+        };
+    }
+
     // ---- Layer 2 diagnostic event reporting (terminal visibility only) ----
 
     /**
@@ -1299,7 +1461,7 @@ class WorkSpaceMonitor {
             const controller = typeof AbortController === 'function' ? new AbortController() : null;
             const timeoutId = controller ? setTimeout(() => controller.abort(), 1500) : null;
 
-            fetch('http://localhost:8000/debug/layer2/event', {
+            this.fetchBackend('http://localhost:8000/debug/layer2/event', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(payload),
@@ -1349,7 +1511,39 @@ class WorkSpaceMonitor {
                 case 'get_status':
                     return respond((async () => {
                         await this.readinessPromise;
-                        return { success: true, state: this.getPublicState() };
+                        return { success: true, state: this.getPublicState(), auth: this.getPublicAuthState() };
+                    })());
+                case 'get_auth_status':
+                    return respond((async () => {
+                        // Best-effort pull from open web app tabs to reflect latest login/logout state.
+                        try { await this.refreshAuthFromWebTabs(); } catch (e) {}
+                        return { success: true, auth: this.getPublicAuthState() };
+                    })());
+                case 'ws_web_auth_state':
+                    return respond((async () => {
+                        if (message.auth) {
+                            console.log('[Auth] Received web auth state update:', message.auth.status, 'onboarding=', !!message.auth.onboardingComplete);
+                            await this.updateExtensionAuthState(message.auth, true);
+                        }
+                        return { success: true, auth: this.getPublicAuthState() };
+                    })());
+                case 'ws_set_extension_auth_state':
+                    return respond((async () => {
+                        if (message.auth) {
+                            await this.updateExtensionAuthState(message.auth, true);
+                        }
+                        return { success: true, auth: this.getPublicAuthState() };
+                    })());
+                case 'ws_extension_sign_out':
+                    return respond((async () => {
+                        console.log('[Auth] Extension sign-out requested');
+                        await this.updateExtensionAuthState({ status: 'unauthenticated', source: 'sign-out' }, true);
+                        try {
+                            if (globalThis.WorkSpaceClerkAuth && typeof globalThis.WorkSpaceClerkAuth.signOut === 'function') {
+                                await globalThis.WorkSpaceClerkAuth.signOut();
+                            }
+                        } catch (e) {}
+                        return { success: true, auth: this.getPublicAuthState() };
                     })());
                 case 'start_camera':
                     return respond((async () => {
@@ -1605,7 +1799,7 @@ class WorkSpaceMonitor {
         // Try backend analysis first, fall back to local
         console.log('📊 Attempting backend analysis...');
         try {
-            const response = await fetch('http://localhost:8000/analyze/tab', {
+            const response = await this.fetchBackend('http://localhost:8000/analyze/tab', {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
@@ -1813,7 +2007,7 @@ class WorkSpaceMonitor {
         const controller = typeof AbortController === 'function' ? new AbortController() : null;
         const timeoutId = controller ? setTimeout(() => controller.abort(), 8000) : null;
         try {
-            const response = await fetch(`${BACKEND_BASE_URL}/session/start`, {
+            const response = await this.fetchBackend(`${BACKEND_BASE_URL}/session/start`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ subject: 'WorkSpace Focus Session', goal_minutes: 60 }),
@@ -1854,7 +2048,7 @@ class WorkSpaceMonitor {
         const controller = typeof AbortController === 'function' ? new AbortController() : null;
         const timeoutId = controller ? setTimeout(() => controller.abort(), 8000) : null;
         try {
-            const response = await fetch(`${BACKEND_BASE_URL}/session/${encodeURIComponent(sessionId)}/end`, {
+            const response = await this.fetchBackend(`${BACKEND_BASE_URL}/session/${encodeURIComponent(sessionId)}/end`, {
                 method: 'PUT',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(payload),

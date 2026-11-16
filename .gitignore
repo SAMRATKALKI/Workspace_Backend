@@ -1,1 +1,11 @@
 node_modules
+
+# Python / PyCache
+__pycache__/
+*.py[cod]
+.env
+ai-backend/.env
+
+# Test & Build Reports
+browser-extension/playwright-report/
+browser-extension/test-results/

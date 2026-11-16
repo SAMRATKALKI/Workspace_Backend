@@ -38,11 +38,18 @@ async def resolve_session_caller(
     Returns (claims, clerk_configured).
     - Valid token + Clerk configured -> (claims, True)
     - No token + Clerk configured -> (None, True)  (anonymous guest path)
-    - Invalid/expired token + Clerk configured -> raises 401
-    - Clerk not configured -> (None, False)  (local/guest path)
+    - Invalid/expired/malformed token + Clerk configured -> raises 401
+    - No token + Clerk not configured -> (None, False)  (local/guest path)
+    - Token presented + Clerk not configured -> raises 401 (never silently downgrade)
     """
     settings = get_settings()
     if not settings.clerk_jwks_url:
+        if authorization:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid or missing authentication token",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
         return None, False
 
     if not authorization:
@@ -112,6 +119,119 @@ async def start_session(
     except Exception as e:
         logger.error(f"❌ Failed to start session: {e}")
         raise HTTPException(status_code=500, detail="Failed to start session")
+
+
+@router.get("/focus/current", response_model=FocusSessionResponse)
+async def get_current_focus_session(
+    caller=Depends(resolve_session_caller),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Get current focus session information for the requesting user.
+
+    Authenticated callers receive their own latest active session only.
+    In local/dev mode with Clerk not configured, the guest identity is used.
+    When Clerk is configured, anonymous callers must authenticate; this
+    endpoint does not safely support cross-caller guest access.
+    """
+    claims, clerk_configured = caller
+    try:
+        if claims and claims.get("sub"):
+            user_id = claims["sub"]
+        elif clerk_configured:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid or missing authentication token",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        else:
+            # Local/development mode without Clerk configured: scope to guest.
+            user_id = "guest"
+
+        logger.debug("🔄 Retrieving current focus session for scoped user")
+
+        active_sessions = await SessionService.get_active_sessions_for_user(
+            user_id, session=db
+        )
+
+        if active_sessions:
+            latest = active_sessions[0]  # repository returns newest first
+
+            start_time = latest.start_time
+            try:
+                if start_time.endswith("Z"):
+                    dt_start = datetime.fromisoformat(start_time[:-1])
+                else:
+                    dt_start = datetime.fromisoformat(start_time.replace("+00:00", ""))
+                elapsed = (datetime.utcnow() - dt_start).total_seconds() / 60
+            except Exception:
+                elapsed = 0
+
+            return FocusSessionResponse(
+                success=True,
+                session_active=True,
+                session_start=start_time,
+                elapsed_minutes=int(elapsed),
+                target_minutes=latest.goal_minutes or 120,
+                distractions_blocked=0,
+                productivity_score=latest.average_focus,
+            )
+
+        return FocusSessionResponse(
+            success=True,
+            session_active=False,
+            session_start=None,
+            elapsed_minutes=0,
+            target_minutes=120,
+            distractions_blocked=0,
+            productivity_score=0.0,
+        )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"❌ Failed to get current focus session: {e}")
+        raise HTTPException(status_code=500, detail="Failed to retrieve focus session")
+
+
+@router.get("/user/{user_id}", response_model=UserSessionsResponse)
+async def get_user_sessions(
+    user_id: str,
+    caller=Depends(resolve_session_caller),
+    db: AsyncSession = Depends(get_db),
+):
+    """Get all sessions for a user.
+
+    Authenticated callers may only list their own sessions. Guest callers
+    cannot enumerate the shared guest identity (rejected) to avoid exposing
+    all guest sessions.
+    """
+    claims, clerk_configured = caller
+    try:
+        if claims is not None:
+            caller_id = claims.get("sub")
+            if user_id != caller_id:
+                raise HTTPException(status_code=403, detail="Access denied")
+        else:
+            # No safe guest listing: session IDs are bearer credentials and
+            # the guest identity is shared across unauthenticated callers.
+            if clerk_configured:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Invalid or missing authentication token",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            raise HTTPException(status_code=403, detail="Access denied")
+
+        logger.debug(f"👤 Retrieving sessions for user: {user_id}")
+        sessions = await SessionService.get_user_sessions(user_id, session=db)
+        return UserSessionsResponse(success=True, data={"sessions": sessions})
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"❌ Failed to get user sessions: {e}")
+        raise HTTPException(status_code=500, detail="Failed to retrieve sessions")
 
 
 @router.get("/{session_id}", response_model=SessionGetResponse)
@@ -184,104 +304,3 @@ async def end_session(
     except Exception as e:
         logger.error(f"❌ Failed to end session: {e}")
         raise HTTPException(status_code=500, detail="Failed to end session")
-
-
-@router.get("/user/{user_id}", response_model=UserSessionsResponse)
-async def get_user_sessions(
-    user_id: str,
-    caller=Depends(resolve_session_caller),
-    db: AsyncSession = Depends(get_db),
-):
-    """Get all sessions for a user.
-
-    Authenticated callers may only list their own sessions. Guest callers
-    cannot enumerate the shared guest identity (rejected) to avoid exposing
-    all guest sessions.
-    """
-    claims, clerk_configured = caller
-    try:
-        if claims is not None:
-            caller_id = claims.get("sub")
-            if user_id != caller_id:
-                raise HTTPException(status_code=403, detail="Access denied")
-        else:
-            # No safe guest listing: session IDs are bearer credentials and
-            # the guest identity is shared across unauthenticated callers.
-            if clerk_configured:
-                raise HTTPException(
-                    status_code=401,
-                    detail="Invalid or missing authentication token",
-                    headers={"WWW-Authenticate": "Bearer"},
-                )
-            raise HTTPException(status_code=403, detail="Access denied")
-
-        logger.debug(f"👤 Retrieving sessions for user: {user_id}")
-        sessions = await SessionService.get_user_sessions(user_id, session=db)
-        return UserSessionsResponse(success=True, data={"sessions": sessions})
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"❌ Failed to get user sessions: {e}")
-        raise HTTPException(status_code=500, detail="Failed to retrieve sessions")
-
-
-@router.get("/focus/current", response_model=FocusSessionResponse)
-async def get_current_focus_session(
-    session: AsyncSession = Depends(get_db),
-):
-    """
-    Get current focus session information.
-    
-    Returns:
-        FocusSessionResponse: Current session status and metrics
-        
-    Note:
-        This endpoint provides legacy compatibility for existing
-        frontend implementations.
-    """
-    try:
-        logger.debug("🔄 Retrieving current focus session")
-        
-        # Get active sessions
-        active_sessions = await SessionService.get_active_sessions(session=session)
-        
-        if active_sessions:
-            # Get the most recent active session
-            latest = max(active_sessions, key=lambda x: x.start_time)
-            
-            # Calculate elapsed time
-            start_time = latest.start_time
-            try:
-                if start_time.endswith("Z"):
-                    dt_start = datetime.fromisoformat(start_time[:-1])
-                else:
-                    dt_start = datetime.fromisoformat(start_time.replace("+00:00", ""))
-                elapsed = (datetime.utcnow() - dt_start).total_seconds() / 60
-            except Exception:
-                elapsed = 0
-            
-            return FocusSessionResponse(
-                success=True,
-                session_active=True,
-                session_start=start_time,
-                elapsed_minutes=int(elapsed),
-                target_minutes=latest.goal_minutes or 120,
-                distractions_blocked=0,  # Could be calculated from events
-                productivity_score=latest.average_focus
-            )
-        
-        # No active session
-        return FocusSessionResponse(
-            success=True,
-            session_active=False,
-            session_start=None,
-            elapsed_minutes=0,
-            target_minutes=120,
-            distractions_blocked=0,
-            productivity_score=0.0
-        )
-        
-    except Exception as e:
-        logger.error(f"❌ Failed to get current focus session: {e}")
-        raise HTTPException(status_code=500, detail="Failed to retrieve focus session")

@@ -45,6 +45,9 @@ class Settings(BaseSettings):
 
     frontend_url: Optional[str] = None
     frontend_vercel_url: Optional[str] = None
+    production_frontend_url: Optional[str] = None
+    # Comma-separated explicit origins (e.g. chrome-extension://<id>) or JSON list
+    chrome_extension_origins: List[str] = []
 
     allowed_origins: List[str] = [
         "https://workspace-frontend-liard.vercel.app",
@@ -104,6 +107,7 @@ class Settings(BaseSettings):
 
     enable_cors: bool = True
     enable_auth: bool = True
+    enable_debug_layer2_endpoint: bool = False
 
     # ============================================================
     # Monitoring
@@ -116,20 +120,47 @@ class Settings(BaseSettings):
     # Validators
     # ============================================================
 
+    @validator("chrome_extension_origins", pre=True)
+    def assemble_chrome_extension_origins(cls, v):
+        """Accept comma-separated string or list of explicit extension origins."""
+        if v is None or v == "":
+            return []
+        if isinstance(v, str):
+            items = [x.strip() for x in v.split(",")]
+            return [x for x in items if x]
+        if isinstance(v, list):
+            return [str(x).strip() for x in v if str(x).strip()]
+        return []
+
     @validator("allowed_origins", pre=True)
     def assemble_cors_origins(cls, v, values):
-        """Combine static origins with environment-provided ones."""
+        """Combine explicit origins from configuration/environment."""
         origins = list(v) if v else []
 
-        if values.get("frontend_url"):
-            origins.append(values["frontend_url"])
+        for key in ("frontend_url", "frontend_vercel_url", "production_frontend_url"):
+            if values.get(key):
+                origins.append(values[key])
 
-        if values.get("frontend_vercel_url"):
-            origins.append(values["frontend_vercel_url"])
+        ext_origins = values.get("chrome_extension_origins") or []
+        if isinstance(ext_origins, str):
+            ext_origins = [x.strip() for x in ext_origins.split(",") if x.strip()]
+        origins.extend([x for x in ext_origins if x])
 
-        # Remove duplicates while preserving order
+        # Remove duplicates/empties while preserving order; keep only explicit origins
         seen = set()
-        return [x for x in origins if not (x in seen or seen.add(x))]
+        cleaned = []
+        for origin in origins:
+            if not origin:
+                continue
+            origin = str(origin).strip()
+            if origin in seen:
+                continue
+            # Never allow wildcard origins with credentials/explicit policy
+            if origin == "*":
+                continue
+            seen.add(origin)
+            cleaned.append(origin)
+        return cleaned
 
     # ============================================================
     # Pydantic Settings Configuration

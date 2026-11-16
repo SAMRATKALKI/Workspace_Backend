@@ -68,10 +68,15 @@ class SessionStartRequest(BaseModel):
 
 
 class SessionEndRequest(BaseModel):
-    """Request model for ending a session."""
-    session_id: str = Field(..., description="Session ID")
-    average_focus: Optional[float] = Field(None, ge=0, le=100, description="Average focus score (0-100)")
-    scores: Optional[List[float]] = Field(None, description="List of focus scores over time")
+    """Request model for ending a session.
+
+    Path session_id is authoritative; body session_id is accepted for backward
+    compatibility but ignored by the route. Body user_id is never trusted for
+    ownership (derived from verified caller/session).
+    """
+    session_id: Optional[str] = Field(None, description="Session ID (ignored; path is authoritative)")
+    average_focus: float = Field(..., ge=0, le=100, description="Average focus score (0-100)")
+    scores: List[float] = Field(..., min_length=1, description="List of focus scores over time")
     timeline: Optional[List[Dict[str, Any]]] = Field(None, description="Timeline of events")
     sites: Optional[List[Dict[str, Any]]] = Field(None, description="Visited sites data")
     user_id: Optional[str] = None

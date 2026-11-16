@@ -1,150 +1,147 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
     <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>WorkSpace</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&family=Outfit:wght@700;800&display=swap" rel="stylesheet">
     <style>
+        :root {
+            --bg: #080808;
+            --surface: #111111;
+            --surface-2: #161616;
+            --border: #1f1f1f;
+            --text: #f5f5f5;
+            --muted: #9a9a9a;
+            --dim: #666666;
+            --amber: #d97706;
+            --amber-bright: #f59e0b;
+            --green: #10b981;
+            --red: #ef4444;
+            --blue: #2563eb;
+        }
+        * { box-sizing: border-box; }
         body {
-            width: 320px;
-            padding: 20px;
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-            background: linear-gradient(135deg, #0f0f23 0%, #1a1a2e 100%);
-            color: white;
+            width: 360px;
+            min-height: 520px;
             margin: 0;
+            padding: 16px;
+            font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+            background: radial-gradient(120% 80% at 50% 0%, #17120c 0%, var(--bg) 55%), var(--bg);
+            color: var(--text);
         }
-        .header {
-            text-align: center;
-            margin-bottom: 16px;
-        }
-        .title {
-            font-size: 18px;
-            font-weight: 600;
-            color: #f59e0b;
-            margin-bottom: 8px;
-        }
-        .status {
-            font-size: 14px;
-            padding: 8px 12px;
-            border-radius: 6px;
-            text-align: center;
-            margin-bottom: 8px;
-        }
-        .status.active {
-            background: #10b981;
-            color: white;
-        }
-        .status.inactive, .status.ready {
-            background: #334155;
-            color: white;
-        }
-        .status.preparing, .status.starting {
-            background: #2563eb;
-            color: white;
-        }
-        .status.error, .status.degraded {
-            background: #ef4444;
-            color: white;
-        }
-        .status.flash {
-            animation: flash-pulse 1.2s ease-out;
-        }
-        @keyframes flash-pulse {
-            0% { background: #f59e0b; }
-            50% { background: #ef4444; }
-            100% { background: #10b981; }
-        }
-        .status-detail {
-            font-size: 12px;
-            line-height: 1.4;
-            opacity: 0.9;
-            min-height: 34px;
-            margin-bottom: 12px;
-            text-align: center;
-        }
-        .controls {
-            display: flex;
-            gap: 10px;
-            margin-bottom: 15px;
-        }
-        .btn {
-            flex: 1;
-            padding: 10px;
-            border: none;
-            border-radius: 6px;
-            cursor: pointer;
-            font-size: 14px;
-            font-weight: 500;
-            transition: all 0.2s;
-        }
-        .btn:disabled {
-            opacity: 0.5;
-            cursor: not-allowed;
-        }
-        .btn.primary {
-            background: #6366f1;
-            color: white;
-        }
-        .btn.primary:hover:not(:disabled) {
-            background: #4f46e5;
-        }
-        .btn.danger {
-            background: #ef4444;
-            color: white;
-        }
-        .btn.danger:hover:not(:disabled) {
-            background: #dc2626;
-        }
-        .stats {
-            background: rgba(255,255,255,0.1);
-            padding: 15px;
-            border-radius: 8px;
-            margin-top: 10px;
-        }
-        .stat-item {
-            display: flex;
-            justify-content: space-between;
-            margin-bottom: 8px;
-            font-size: 14px;
-            gap: 10px;
-        }
-        .stat-label {
-            opacity: 0.8;
-        }
-        .stat-value {
-            font-weight: 600;
-            text-align: right;
-            word-break: break-word;
-        }
+        .shell { display: flex; flex-direction: column; gap: 14px; }
+        .brand { display: flex; align-items: center; justify-content: space-between; }
+        .logo { font-family: 'Outfit', sans-serif; font-weight: 800; font-size: 18px; letter-spacing: 0.04em; display: flex; align-items: center; gap: 4px; }
+        .logo-bulb { color: var(--amber-bright); font-size: 16px; }
+        .pill { font-size: 11px; padding: 4px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); background: rgba(255,255,255,0.02); }
+        .card { background: linear-gradient(180deg, rgba(255,255,255,0.03), rgba(255,255,255,0.01)); border: 1px solid var(--border); border-radius: 14px; padding: 14px; }
+        .hero-title { font-family: 'Outfit', sans-serif; font-size: 22px; line-height: 1.1; margin: 2px 0 6px; }
+        .hero-sub { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.45; }
+        .state-label { font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--amber-bright); margin-bottom: 8px; font-weight: 700; }
+        .status { font-size: 13px; padding: 8px 10px; border-radius: 8px; text-align: center; margin: 8px 0; border: 1px solid transparent; }
+        .status.active { background: rgba(16,185,129,0.12); color: #6ee7b7; border-color: rgba(16,185,129,0.25); }
+        .status.inactive, .status.ready { background: rgba(148,163,184,0.08); color: #cbd5e1; border-color: rgba(148,163,184,0.18); }
+        .status.preparing, .status.starting { background: rgba(37,99,235,0.12); color: #93c5fd; border-color: rgba(37,99,235,0.25); }
+        .status.degraded, .status.error { background: rgba(245,158,11,0.12); color: #fcd34d; border-color: rgba(245,158,11,0.25); }
+        .substatus { font-size: 12px; color: var(--muted); text-align: center; min-height: 18px; }
+        .detail { font-size: 11px; color: var(--dim); text-align: center; line-height: 1.4; min-height: 16px; margin-top: 4px; }
+        .actions { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+        .row { display: flex; gap: 8px; }
+        .button { width: 100%; padding: 11px 12px; border: 1px solid transparent; border-radius: 10px; font-size: 13px; font-weight: 700; cursor: pointer; transition: 0.15s ease; font-family: inherit; }
+        .button:disabled { opacity: 0.5; cursor: not-allowed; }
+        .btn-primary { background: var(--amber); color: #111; }
+        .btn-primary:hover:not(:disabled) { background: var(--amber-bright); }
+        .btn-secondary { background: transparent; color: var(--text); border-color: var(--border); }
+        .btn-secondary:hover:not(:disabled) { border-color: #333; background: rgba(255,255,255,0.03); }
+        .btn-danger { background: rgba(239,68,68,0.12); color: #fca5a5; border-color: rgba(239,68,68,0.25); }
+        .btn-danger:hover:not(:disabled) { background: rgba(239,68,68,0.18); }
+        .btn-success { background: rgba(16,185,129,0.14); color: #6ee7b7; border-color: rgba(16,185,129,0.25); }
+        .btn-success:hover:not(:disabled) { background: rgba(16,185,129,0.2); }
+        .timer { font-size: 28px; font-weight: 800; color: var(--amber-bright); text-align: center; margin: 10px 0 4px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace; }
+        .stats { font-size: 11px; color: var(--dim); text-align: center; line-height: 1.5; }
+        .blocked-sites { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); }
+        .blocked-title { font-size: 11px; font-weight: 700; color: #fca5a5; margin-bottom: 6px; }
+        .blocked-list { font-size: 11px; color: var(--muted); line-height: 1.4; max-height: 72px; overflow: auto; }
+        .blocked-item { margin-bottom: 3px; }
+        .hidden { display: none !important; }
+        .footer-note { font-size: 11px; color: var(--dim); line-height: 1.4; text-align: center; }
+        .link { color: var(--amber-bright); text-decoration: none; }
     </style>
 </head>
 <body>
-    <div class="header">
-        <div class="title">🎯 WorkSpace AI</div>
-        <div id="sessionStatus" class="status preparing">Preparing...</div>
-        <div id="statusDetail" class="status-detail">Initializing background systems.</div>
-    </div>
+    <div class="shell">
+        <div class="brand">
+            <div class="logo">WORK<span class="logo-bulb">◉</span>SPACE</div>
+            <div id="appPill" class="pill">Command Center</div>
+        </div>
 
-    <div class="controls">
-        <button id="startBtn" class="btn primary" disabled>Start Session</button>
-        <button id="stopBtn" class="btn danger" disabled>Stop Session</button>
-    </div>
+        <!-- State: loading/auth check -->
+        <section id="view-loading" class="card">
+            <div class="state-label">Loading</div>
+            <div class="status preparing">Checking your workspace…</div>
+            <div class="substatus">Restoring session and system state.</div>
+        </section>
 
-    <div class="stats">
-        <div class="stat-item">
-            <span class="stat-label">Backend Session:</span>
-            <span id="sessionId" class="stat-value">-</span>
-        </div>
-        <div class="stat-item">
-            <span class="stat-label">Sites Blocked:</span>
-            <span id="blockedCount" class="stat-value">0</span>
-        </div>
-        <div class="stat-item">
-            <span class="stat-label">Session Time:</span>
-            <span id="sessionTime" class="stat-value">0:00</span>
-        </div>
-        <div class="stat-item">
-            <span class="stat-label">Current Tab:</span>
-            <span id="currentSite" class="stat-value">-</span>
-        </div>
+        <!-- State: unauthenticated -->
+        <section id="view-unauth" class="card hidden">
+            <div class="state-label">Welcome</div>
+            <h1 class="hero-title">Train your focus, not just your time.</h1>
+            <p class="hero-sub">Sign in to sync your profile, timetable, and focus sessions across WorkSpace.</p>
+            <div class="actions">
+                <button id="openSignInBtn" class="button btn-primary">Log In</button>
+                <button id="openSignUpBtn" class="button btn-secondary">Create Account</button>
+            </div>
+            <p class="footer-note" style="margin:10px 0 0;">Authentication opens in WorkSpace to keep your account secure.</p>
+        </section>
+
+        <!-- State: authenticated but onboarding incomplete -->
+        <section id="view-onboarding" class="card hidden">
+            <div class="state-label">Profile setup required</div>
+            <h2 class="hero-title" style="font-size:20px;">Complete your profile to continue.</h2>
+            <p id="onboardingUser" class="hero-sub">Finish onboarding so WorkSpace can personalize your timetable and sessions.</p>
+            <div class="actions">
+                <button id="continueOnboardingBtn" class="button btn-primary">Continue Profile Setup</button>
+                <button id="signOutBtnIncomplete" class="button btn-secondary">Sign Out</button>
+            </div>
+        </section>
+
+        <!-- State: authenticated + complete (command center / session controls) -->
+        <section id="view-complete" class="card hidden">
+            <div class="state-label">Command Center</div>
+            <div id="completeUser" class="substatus" style="margin-bottom:6px;"></div>
+            <div id="status" class="status inactive">⏳ PREPARING</div>
+            <div id="substatus" class="substatus">Initializing background systems.</div>
+            <div id="detail" class="detail"></div>
+
+            <div id="sessionInfo" style="display: none;">
+                <div id="timer" class="timer">00:00</div>
+                <div class="blocked-sites">
+                    <div class="blocked-title">Recently blocked sites</div>
+                    <div id="blockedList" class="blocked-list">No sites blocked yet</div>
+                </div>
+            </div>
+
+            <div class="actions">
+                <div class="row">
+                    <button id="openDashboardBtn" class="button btn-secondary">Dashboard</button>
+                    <button id="openTimetableBtn" class="button btn-secondary">Timetable</button>
+                </div>
+                <button id="startBtn" class="button btn-success">Start Session</button>
+                <button id="stopBtn" class="button btn-danger hidden">Stop Session</button>
+                <button id="signOutBtnComplete" class="button btn-secondary">Sign Out</button>
+            </div>
+
+            <div class="stats" style="margin-top:10px;">
+                <div>AI-Powered Tab Monitoring</div>
+                <div>Status: <span id="extensionStatus">PREPARING</span></div>
+                <div id="lastBlocked"></div>
+            </div>
+        </section>
+
+        <div id="globalError" class="footer-note hidden"></div>
     </div>
 
     <script src="popup_simple.js"></script>

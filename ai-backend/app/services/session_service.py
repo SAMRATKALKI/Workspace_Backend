@@ -271,6 +271,24 @@ class SessionService:
             raise RuntimeError(f"Active sessions retrieval failed: {str(e)}")
 
     @staticmethod
+    async def get_active_sessions_for_user(
+        user_id: str,
+        *,
+        session: AsyncSession,
+    ) -> List[SessionData]:
+        """Get active sessions for a specific user, newest first."""
+        try:
+            if not user_id:
+                raise ValueError("User ID cannot be empty")
+            sessions = await SessionRepository.get_active_by_user(session, user_id)
+            return [SessionService._to_session_data(session_record) for session_record in sessions]
+        except ValueError:
+            raise
+        except Exception as e:
+            logger.error(f"❌ Failed to get active sessions for user: {e}")
+            raise RuntimeError(f"Active sessions retrieval failed: {str(e)}")
+
+    @staticmethod
     async def record_event_validated(
         session_id: str,
         event_type: str,

@@ -40,6 +40,63 @@ UUID_RE = re.compile(r"^session_[0-9a-f]{32}$")
 LEGACY_ID = "session_1793801022820"
 
 
+def _effective_pg_url() -> str:
+    from app.core.config import get_settings
+
+    return os.getenv("WORKSPACE_TEST_DATABASE_URL") or get_settings().database_url
+
+
+async def _ensure_legacy_audit_session_if_workspace_test() -> None:
+    """Ensure legacy audit session fixture exists in workspace_test (fail-closed)."""
+    expected = os.getenv("WORKSPACE_TEST_DB_NAME", "workspace_test")
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    eng = create_async_engine(_effective_pg_url(), pool_pre_ping=True)
+    try:
+        async with eng.begin() as conn:
+            current = (await conn.execute(text("select current_database()"))).scalar_one()
+            if current != expected:
+                raise AssertionError(
+                    f"Refusing legacy fixture seed: connected DB '{current}' != expected '{expected}'"
+                )
+            existing = (
+                await conn.execute(
+                    text("select 1 from sessions where id = :id"),
+                    {"id": LEGACY_ID},
+                )
+            ).first()
+            if existing is None:
+                await conn.execute(
+                    text(
+                        """
+                        insert into sessions (
+                            id, user_id, subject, goal_minutes, status,
+                            start_time, end_time, average_focus, scores, timeline, sites
+                        ) values (
+                            :id, :user_id, :subject, :goal_minutes, :status,
+                            :start_time, :end_time, :average_focus, :scores, CAST(:timeline AS jsonb), CAST(:sites AS jsonb)
+                        )
+                        """
+                    ),
+                    {
+                        "id": LEGACY_ID,
+                        "user_id": "guest",
+                        "subject": "audit_probe",
+                        "goal_minutes": 30,
+                        "status": "active",
+                        "start_time": datetime.now(timezone.utc),
+                        "end_time": None,
+                        "average_focus": 0.0,
+                        "scores": [],
+                        "timeline": "[]",
+                        "sites": "[]",
+                    },
+                )
+    finally:
+        await eng.dispose()
+
+
 def run(coro):
     return asyncio.run(coro)
 
@@ -441,10 +498,10 @@ requires_pg = pytest.mark.skipif(not pg_ok, reason="PostgreSQL DATABASE_URL not 
 def test_pg_audit_session_1793801022820_survives():
     from sqlalchemy import text
     from sqlalchemy.ext.asyncio import create_async_engine
-    from app.core.config import get_settings
 
     async def runq():
-        eng = create_async_engine(get_settings().database_url, pool_pre_ping=True)
+        await _ensure_legacy_audit_session_if_workspace_test()
+        eng = create_async_engine(_effective_pg_url(), pool_pre_ping=True)
         try:
             async with eng.connect() as s:
                 r = await s.execute(
@@ -512,10 +569,10 @@ def test_pg_guest_lifecycle_uuid_and_persisted():
 @requires_pg
 def test_pg_legacy_timestamp_id_retrievable():
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-    from app.core.config import get_settings
 
     async def runq():
-        eng = create_async_engine(get_settings().database_url, pool_pre_ping=True)
+        await _ensure_legacy_audit_session_if_workspace_test()
+        eng = create_async_engine(_effective_pg_url(), pool_pre_ping=True)
         fac = async_sessionmaker(bind=eng, class_=AsyncSession, expire_on_commit=False)
         try:
             async with fac() as db:

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
 import sys
 import uuid
 from datetime import date, datetime, timedelta, timezone
@@ -91,10 +92,69 @@ requires_pg = pytest.mark.skipif(not pg_ok, reason="PostgreSQL DATABASE_URL not 
 LEGACY_ID = "session_1793801022820"
 
 
-async def _make_session_factory():
+def _effective_pg_url() -> str:
+    """Resolve DB URL for Phase F tests (respects explicit workspace_test override)."""
+    import os
     from app.core.config import get_settings
 
-    eng = create_async_engine(get_settings().database_url, pool_pre_ping=True)
+    return os.getenv("WORKSPACE_TEST_DATABASE_URL") or get_settings().database_url
+
+
+async def _ensure_legacy_audit_session_if_workspace_test() -> None:
+    """Deterministically ensure required legacy audit row exists in workspace_test only.
+
+    Some Phase F/legacy-compat tests assert presence of session_1793801022820 as an
+    invariant fixture. If missing in workspace_test, seed it using the established
+    contract/schema (never copy from Workspace; never target non-test DB).
+    """
+    expected = os.getenv("WORKSPACE_TEST_DB_NAME", "workspace_test")
+    eng = create_async_engine(_effective_pg_url(), pool_pre_ping=True)
+    try:
+        async with eng.begin() as conn:
+            current = (await conn.execute(text("select current_database()"))).scalar_one()
+            if current != expected:
+                raise AssertionError(
+                    f"Refusing legacy fixture seed: connected DB '{current}' != expected '{expected}'"
+                )
+            existing = (
+                await conn.execute(
+                    text("select 1 from sessions where id = :id"),
+                    {"id": LEGACY_ID},
+                )
+            ).first()
+            if existing is None:
+                await conn.execute(
+                    text(
+                        """
+                        insert into sessions (
+                            id, user_id, subject, goal_minutes, status,
+                            start_time, end_time, average_focus, scores, timeline, sites
+                        ) values (
+                            :id, :user_id, :subject, :goal_minutes, :status,
+                            :start_time, :end_time, :average_focus, :scores, CAST(:timeline AS jsonb), CAST(:sites AS jsonb)
+                        )
+                        """
+                    ),
+                    {
+                        "id": LEGACY_ID,
+                        "user_id": "guest",
+                        "subject": "audit_probe",
+                        "goal_minutes": 30,
+                        "status": "active",
+                        "start_time": datetime.now(timezone.utc),
+                        "end_time": None,
+                        "average_focus": 0.0,
+                        "scores": [],
+                        "timeline": "[]",
+                        "sites": "[]",
+                    },
+                )
+    finally:
+        await eng.dispose()
+
+
+async def _make_session_factory():
+    eng = create_async_engine(_effective_pg_url(), pool_pre_ping=True)
     fac = async_sessionmaker(bind=eng, class_=AsyncSession, expire_on_commit=False)
     return eng, fac
 
@@ -408,6 +468,7 @@ def test_retention_rolling_7_days_boundaries_and_isolation():
     clerk = _unique_clerk("ret")
     try:
         async def runq():
+            await _ensure_legacy_audit_session_if_workspace_test()
             eng, fac = await _make_session_factory()
             try:
                 # baseline counts for Phase A-D tables
@@ -663,6 +724,7 @@ def test_timetable_api_minimal_contract_and_ownership():
 def test_phase_a_d_invariants_still_hold():
     """Sanity: legacy session untouched and core Phase A-D tables exist."""
     async def runq():
+        await _ensure_legacy_audit_session_if_workspace_test()
         eng, fac = await _make_session_factory()
         try:
             async with fac() as db:
