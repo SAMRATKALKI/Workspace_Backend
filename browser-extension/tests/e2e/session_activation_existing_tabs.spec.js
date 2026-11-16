@@ -37,10 +37,25 @@ test.describe('Group B - Session activation with existing tabs', () => {
 
     // 7-9. Open popup and click actual Start Session control (real flow)
     const popup = await openPopupPage(context, extId);
-    await popup.waitForSelector('#startBtn', { timeout: 15000 });
+    // Popup command-center/session controls are shown in authenticated+onboarding-complete view.
+    // Seed extension UI auth state (storage) so the real Start Session control is reachable in E2E
+    // without modifying frozen auth implementation/sync logic.
+    await popup.evaluate(async () => {
+      await chrome.storage.local.set({
+        wsExtensionAuthState: {
+          status: 'authenticated',
+          onboardingComplete: true,
+          user: { name: 'E2E User', email: 'e2e@example.test' },
+          updatedAt: Date.now(),
+        },
+      });
+    });
+    await popup.reload({ waitUntil: 'domcontentloaded' });
+    await popup.waitForSelector('#view-complete:not(.hidden) #startBtn, #startBtn', { timeout: 15000 });
     await popup.waitForFunction(() => {
       const btn = document.getElementById('startBtn');
-      return btn && !btn.disabled;
+      const view = document.getElementById('view-complete');
+      return btn && view && !view.classList.contains('hidden') && !btn.disabled;
     }, { timeout: 60000 });
     await popup.click('#startBtn');
 
