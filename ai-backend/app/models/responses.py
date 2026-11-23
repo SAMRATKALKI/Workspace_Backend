@@ -84,6 +84,7 @@ class SessionData(BaseModel):
     scores: List[float]
     timeline: Optional[List[Dict[str, Any]]]
     sites: Optional[List[Dict[str, Any]]]
+    timetable_entry_id: Optional[str] = None
 
 
 class SessionStartResponse(BaseResponse):
@@ -109,6 +110,10 @@ class UserSessionsResponse(BaseResponse):
 class FocusSessionResponse(BaseResponse):
     """Response model for current focus session."""
     session_active: bool
+    session_id: Optional[str] = None
+    subject: Optional[str] = None
+    timetable_entry_id: Optional[str] = None
+    duration_minutes: Optional[int] = None
     session_start: Optional[str]
     elapsed_minutes: int
     target_minutes: int

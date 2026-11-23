@@ -7,6 +7,47 @@ const STORAGE_KEYS = {
   authState: 'wsExtensionAuthState' // { status: 'unauthenticated'|'authenticated', onboardingComplete: boolean, user?: {...}, updatedAt }
 };
 
+// ---- Timetable session selector helpers (Start Session) ----
+// Validate + normalize timetable entries received from the background.
+// Entries without a usable timetable entry ID are dropped; duplicates are
+// removed so the two-column selector never renders the same block twice.
+function sanitizeTimetableBlocks(blocks) {
+  const seen = new Set();
+  const out = [];
+  for (const block of Array.isArray(blocks) ? blocks : []) {
+    if (!block || typeof block !== 'object') continue;
+    const id = typeof block.id === 'string' && block.id ? block.id : null;
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const scheduledStart = typeof block.scheduled_start === 'string' && block.scheduled_start ? block.scheduled_start : null;
+    const scheduledEnd = typeof block.scheduled_end === 'string' && block.scheduled_end ? block.scheduled_end : null;
+    out.push({
+      id,
+      subject: typeof block.subject === 'string' ? block.subject.trim() : '',
+      scheduledStart,
+      scheduledEnd,
+      durationMinutes: sanitizeDurationMinutes(block.duration_minutes) || timetableMinutesBetween(scheduledStart, scheduledEnd),
+      completed: block.completed === true
+    });
+  }
+  return out;
+}
+
+function sanitizeDurationMinutes(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return 0;
+  return Math.floor(value);
+}
+
+function timetableMinutesBetween(start, end) {
+  if (!start || !end) return 0;
+  const toMinutes = (t) => {
+    const p = String(t).split(':');
+    const hours = Number(p[0]);
+    return Number.isFinite(hours) ? hours * 60 + Number(p[1] || 0) : 0;
+  };
+  return Math.max(0, toMinutes(end) - toMinutes(start));
+}
+
 class PopupController {
   constructor() {
     this.state = {
@@ -17,6 +58,11 @@ class PopupController {
       session: { active: false, backendSessionId: null, startTime: null, blockedCount: 0 }
     };
     this.auth = { status: 'loading', onboardingComplete: false, user: null };
+    this.selectorState = 'idle';
+    this.selectorBlocks = [];
+    this.selectorSelected = null;      // { id, subject } — validated timetable entry
+    this.selectorStarting = false;
+    this.selectorErrorMessage = '';
     this.webBaseUrl = DEFAULT_WEB_BASE_URL;
     this.lastBlocked = null;
     this.timerInterval = null;
@@ -85,8 +131,17 @@ class PopupController {
       startBtn: document.getElementById('startBtn'),
       stopBtn: document.getElementById('stopBtn'),
       timer: document.getElementById('timer'),
+      currentWork: document.getElementById('currentWork'),
       blockedList: document.getElementById('blockedList'),
-      lastBlocked: document.getElementById('lastBlocked')
+      lastBlocked: document.getElementById('lastBlocked'),
+      timetableSelector: {
+        container: document.getElementById('timetableSelector'),
+        state: document.getElementById('timetableSelectorState'),
+        list: document.getElementById('timetableSelectorList'),
+        error: document.getElementById('timetableSelectorError'),
+        retry: document.getElementById('timetableSelectorRetry'),
+        retryBtn: document.getElementById('retryTimetableBtn')
+      }
     };
   }
 
@@ -99,8 +154,14 @@ class PopupController {
     on(this.els.openTimetableBtn, () => this.openWebPage('/modules/timetable/pages/timetable.html'));
     on(this.els.signOutBtnIncomplete, () => this.signOut());
     on(this.els.signOutBtnComplete, () => this.signOut());
-    on(this.els.startBtn, () => this.startSession());
+    // Start Session: opens the timetable selector when nothing is selected,
+    // and starts the study session when a valid entry is selected.
+    on(this.els.startBtn, () => {
+      if (this.selectorSelected) this.startStudySession();
+      else this.openTimetableSelector();
+    });
     on(this.els.stopBtn, () => this.stopSession());
+    on(this.els.timetableSelector.retryBtn, () => this.openTimetableSelector());
   }
 
   listenForUpdates() {
@@ -230,8 +291,8 @@ class PopupController {
     await chrome.tabs.create({ url: this.getWebUrl('/', { authAction: 'signOut' }) });
   }
 
-  async send(action) {
-    return chrome.runtime.sendMessage({ action });
+  async send(action, payload = {}) {
+    return chrome.runtime.sendMessage({ action, ...(payload || {}) });
   }
 
   async refreshStatus() {
@@ -306,6 +367,170 @@ class PopupController {
     }, 3000);
   }
 
+  // Open the timetable session selector: fetch the authenticated user's
+  // timetable from the background and render it as a two-column selector.
+  // No session is started here; entries are display-only at this stage.
+  openTimetableSelector() {
+    if (this.selectorStarting) return;
+    if (this.selectorState === 'loading') return; // already fetching
+    this.selectorSelected = null;
+    this.selectorErrorMessage = '';
+    this.selectorState = 'loading';
+    this.selectorBlocks = [];
+    this.renderTimetableSelector();
+    this.send('open_session_selector')
+      .then((response) => this.applyTimetableResponse(response))
+      .catch((err) => this.applyTimetableResponse({
+        success: false,
+        error: 'network',
+        message: err && err.message ? err.message : 'Network error'
+      }))
+      .finally(() => this.renderTimetableSelector());
+  }
+
+  // Select a study block. Completed and invalid blocks are not selectable;
+  // clicking the selected block deselects it.
+  onSelectEntry(block) {
+    if (!block || block.completed) return;
+    if (this.selectorSelected && this.selectorSelected.id === block.id) {
+      this.selectorSelected = null;
+    } else {
+      this.selectorSelected = { id: block.id, subject: block.subject || '' };
+    }
+    this.renderTimetableSelector();
+    this.render();
+  }
+
+  getStartDisabled() {
+    if (this.selectorStarting) return true;                 // duplicate-click guard
+    if (this.selectorSelected) return false;                // valid selection enables start
+    if (this.selectorState === 'entries' || this.selectorState === 'loading') return true; // selector open, no selection
+    const state = this.state || {};
+    const isReady = state.lifecycleState === 'READY';
+    const isStarting = state.lifecycleState === 'STARTING';
+    return (
+      !(isReady || isStarting === false) ||
+      isStarting ||
+      state.lifecycleState === 'PREPARING' ||
+      state.lifecycleState === 'RECOVERING' // never start while reconciling
+    );
+  }
+
+  async startStudySession() {
+    const block = this.selectorSelected;
+    if (!block || this.selectorStarting) return;
+    this.selectorStarting = true;
+    this.selectorErrorMessage = '';
+    this.renderTimetableSelector();
+    try {
+      const response = await this.send('start_session', {
+        timetable_entry_id: block.id,
+        subject: block.subject || 'WorkSpace Focus Session'
+      });
+      if (response && response.state) this.state = response.state;
+      if (!response || response.success === false) {
+        this.showTimetableSelectorError(response && response.error ? response.error : 'Failed to start session');
+      } else if (response && response.alreadyActive) {
+        // Reconciled/adopted an existing active session — render its ACTIVE state.
+        this.render();
+      }
+    } catch (err) {
+      this.showTimetableSelectorError(err && err.message ? err.message : String(err));
+    } finally {
+      this.selectorStarting = false;
+      this.renderTimetableSelector();
+      this.render();
+    }
+  }
+
+  showTimetableSelectorError(message) {
+    this.selectorErrorMessage = message || 'Failed to start session';
+    this.renderTimetableSelector();
+  }
+
+  applyTimetableResponse(response) {
+    if (!response || response.success !== true) {
+      const error = (response && response.error) || 'network';
+      this.selectorState = ['auth', 'backend', 'network', 'invalid'].includes(error)
+        ? `error:${error}`
+        : 'error:invalid';
+      return;
+    }
+    this.selectorBlocks = sanitizeTimetableBlocks(response.blocks);
+    if (this.selectorBlocks.length > 0) {
+      this.selectorState = 'entries';
+    } else if (response.hasPlan) {
+      this.selectorState = 'empty';
+    } else {
+      this.selectorState = 'noplan';
+    }
+  }
+
+  renderTimetableSelector() {
+    const sel = this.els.timetableSelector;
+    if (!sel) return;
+    const state = this.selectorState;
+    const isError = typeof state === 'string' && state.startsWith('error:');
+    const errorText = {
+      'error:auth': (this.auth && this.auth.status === 'authenticated')
+        ? 'Authentication failed — the schedule could not be loaded. Please sign in again or try again.'
+        : 'Sign in required — open Log In to view your schedule.',
+      'error:backend': 'Backend unavailable — try again in a moment.',
+      'error:network': 'Could not reach the WorkSpace backend.',
+      'error:invalid': 'Received an unexpected response — try again.'
+    }[state] || '';
+    const statusText = {
+      loading: 'Loading your schedule…',
+      empty: 'No study blocks scheduled for today.',
+      noplan: 'No timetable has been created yet.'
+    }[state] || '';
+
+    const startError = this.selectorErrorMessage || '';
+
+    if (sel.error) {
+      sel.error.classList.toggle('hidden', !isError && !startError);
+      sel.error.textContent = isError ? errorText : startError;
+    }
+    if (sel.retry) sel.retry.classList.toggle('hidden', !isError);
+    // Show the message once: the status line carries normal states, the error
+    // line carries errors so the message never appears twice in the UI.
+    if (sel.state) sel.state.textContent = isError ? '' : (errorText || statusText || '');
+    if (sel.list) {
+      if (state === 'entries') this.renderTimetableBlocks(sel.list, this.selectorBlocks);
+      else sel.list.textContent = '';
+    }
+    // Re-render so the Start button state (selection/disabled) stays in sync.
+    this.render();
+  }
+
+  renderTimetableBlocks(list, blocks) {
+    list.textContent = '';
+    for (const block of blocks || []) {
+      const isSelected = !!this.selectorSelected && this.selectorSelected.id === block.id;
+      const item = document.createElement('div');
+      item.className = 'timetable-item' + (block.completed ? ' completed' : '') + (isSelected ? ' selected' : '');
+      item.setAttribute('data-entry-id', block.id);
+      const title = document.createElement('div');
+      title.className = 'timetable-item-title';
+      title.textContent = block.subject || 'Study session';
+      const timeParts = [];
+      if (block.scheduledStart) {
+        timeParts.push(block.scheduledEnd ? `${block.scheduledStart} – ${block.scheduledEnd}` : block.scheduledStart);
+      }
+      if (block.durationMinutes) timeParts.push(`${block.durationMinutes} min`);
+      const meta = document.createElement('div');
+      meta.className = 'timetable-item-meta';
+      meta.textContent = timeParts.join(' · ');
+      item.appendChild(title);
+      item.appendChild(meta);
+      if (!block.completed) {
+        item.classList.add('clickable');
+        item.addEventListener('click', () => this.onSelectEntry(block));
+      }
+      list.appendChild(item);
+    }
+  }
+
   formatTime(ms) {
     const total = Math.max(0, Math.floor(ms / 1000));
     const m = Math.floor(total / 60);
@@ -313,11 +538,20 @@ class PopupController {
     return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   }
 
+  formatCountdown(ms) {
+    const total = Math.max(0, Math.floor(ms / 1000));
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+
   getStatusLabel() {
     switch (this.state.lifecycleState) {
       case 'PREPARING': return '⏳ PREPARING';
       case 'READY': return '✅ READY TO START';
       case 'STARTING': return '⏳ STARTING SESSION';
+      case 'RECOVERING': return '⏳ RECOVERING';
       case 'ACTIVE': return '✅ SESSION ACTIVE';
       case 'DEGRADED': return '⚠️ SYSTEM NOT READY';
       case 'ERROR': return '⚠️ ERROR';
@@ -331,7 +565,8 @@ class PopupController {
       case 'READY':
       case 'INACTIVE': return 'status ready';
       case 'PREPARING':
-      case 'STARTING': return 'status preparing';
+      case 'STARTING':
+      case 'RECOVERING': return 'status preparing';
       case 'DEGRADED':
       case 'ERROR':
       default: return 'status degraded';
@@ -374,8 +609,6 @@ class PopupController {
     const state = this.state || {};
     const session = state.session || {};
     const isActive = !!session.active && state.lifecycleState === 'ACTIVE';
-    const isReady = state.lifecycleState === 'READY';
-    const isStarting = state.lifecycleState === 'STARTING';
 
     if (this.els.status) {
       this.els.status.className = this.getStatusClass();
@@ -386,12 +619,21 @@ class PopupController {
     if (this.els.extensionStatus) this.els.extensionStatus.textContent = state.lifecycleState || 'UNKNOWN';
 
     if (this.els.sessionInfo) this.els.sessionInfo.style.display = isActive ? 'block' : 'none';
+    // Current work: subject of the active study session (from the backend-derived
+    // timetable entry via the background study state).
+    if (this.els.currentWork) {
+      const study = (isActive && session.study) || null;
+      this.els.currentWork.textContent = study && study.subject ? `Current Work: ${study.subject}` : '';
+    }
     if (this.els.startBtn) {
       this.els.startBtn.classList.toggle('hidden', isActive);
-      this.els.startBtn.disabled = !(isReady || isStarting === false) || isStarting || state.lifecycleState === 'PREPARING';
+      this.els.startBtn.disabled = this.getStartDisabled();
       if (state.lifecycleState === 'PREPARING') this.els.startBtn.textContent = 'Preparing...';
       else if (state.lifecycleState === 'STARTING') this.els.startBtn.textContent = 'Starting...';
       else this.els.startBtn.textContent = 'Start Session';
+    }
+    if (this.els.timetableSelector && this.els.timetableSelector.container) {
+      this.els.timetableSelector.container.classList.toggle('hidden', isActive);
     }
     if (this.els.stopBtn) {
       this.els.stopBtn.classList.toggle('hidden', !isActive);
@@ -399,7 +641,18 @@ class PopupController {
     }
 
     if (this.els.timer) {
-      this.els.timer.textContent = (isActive && session.startTime) ? this.formatTime(Date.now() - session.startTime) : '00:00';
+      let timerText = '00:00';
+      if (isActive && session.startTime) {
+        const study = session.study || null;
+        const elapsedMs = Date.now() - session.startTime;
+        if (study && study.durationMinutes) {
+          // Remaining time: full session duration from the actual start, decreasing each render.
+          timerText = this.formatCountdown((study.durationMinutes * 60000) - elapsedMs);
+        } else {
+          timerText = this.formatTime(elapsedMs); // No study/duration data — elapsed fallback, no fabricated values.
+        }
+      }
+      this.els.timer.textContent = timerText;
     }
 
     if (this.els.blockedList) {

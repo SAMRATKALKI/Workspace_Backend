@@ -7,18 +7,23 @@ to PostgreSQL through the session repository and session event repository.
 PostgreSQL is the sole persistence layer.
 """
 
+import hashlib
 import logging
 import uuid
 from typing import Any, Dict, List, Optional
 from datetime import datetime, timezone
 
 from fastapi import HTTPException
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.db.session import Session as SessionRecord
 from app.models.responses import SessionData
 from app.repositories.session_event_repository import SessionEventRepository
 from app.repositories.session_repository import SessionRepository
+from app.repositories.study_plan_repository import DailyStudyPlanRepository
+from app.repositories.user_repository import UserRepository
+from app.services.study_plan_service import StudyPlanService
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +65,7 @@ class SessionService:
             scores=list(session.scores or []),
             timeline=session.timeline or [],
             sites=session.sites or [],
+            timetable_entry_id=session.timetable_entry_id,
         )
 
     @staticmethod
@@ -89,30 +95,121 @@ class SessionService:
             raise HTTPException(status_code=403, detail="Access denied")
 
     @staticmethod
+    async def _resolve_study_session_params(
+        session: AsyncSession,
+        *,
+        user_id: str,
+        timetable_entry_id: Optional[str],
+        goal_minutes: Optional[int],
+    ) -> tuple[str, Optional[int]]:
+        """Validate a study-session start against the authenticated user's timetable.
+
+        Returns ``(subject, goal_minutes)`` derived from the timetable entry.
+        Client-supplied subject/duration are never trusted for study starts:
+        they are derived from the database row and validated for consistency.
+        """
+        internal_user = await UserRepository.get_by_clerk_user_id(session, user_id)
+        if internal_user is None:
+            raise HTTPException(
+                status_code=401,
+                detail="Authentication required to start a study session",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        try:
+            entry_id = uuid.UUID(timetable_entry_id)
+        except (ValueError, TypeError, AttributeError):
+            raise HTTPException(status_code=400, detail="Invalid timetable_entry_id")
+
+        entry = await DailyStudyPlanRepository.get_entry_by_id(session, entry_id)
+        if entry is None or entry.daily_plan is None or entry.daily_plan.user_id != internal_user.id:
+            # Ownership is enforced against the timetable plan owner (internal
+            # user), never against client-supplied data.
+            raise HTTPException(status_code=404, detail="Timetable entry not found")
+
+        if entry.entry_type != "session":
+            raise HTTPException(status_code=400, detail="Timetable entry is not a study block")
+
+        if entry.completed:
+            raise HTTPException(status_code=400, detail="Timetable entry is already completed")
+
+        subject = StudyPlanService.serialize_timetable_subject(entry)
+        duration = StudyPlanService.entry_duration_minutes(entry)
+        if duration > 0 and goal_minutes is not None and int(goal_minutes) != duration:
+            raise HTTPException(
+                status_code=400,
+                detail="Goal minutes do not match the timetable entry duration",
+            )
+        resolved_goal = duration if duration > 0 else (goal_minutes or None)
+        return subject, resolved_goal
+
+    @staticmethod
     async def create_session(
         subject: str,
         user_id: str,
         goal_minutes: Optional[int] = None,
         *,
         session: AsyncSession,
+        timetable_entry_id: Optional[str] = None,
     ) -> SessionData:
         """
         Create a new study session.
 
         Args:
-            subject: Study subject/topic
-            user_id: User identifier
-            goal_minutes: Optional goal in minutes
-            session: SQLAlchemy async session from the FastAPI dependency
+            subject: Study subject/topic (derived from the timetable entry
+                when ``timetable_entry_id`` is provided).
+            user_id: User identifier (Clerk sub).
+            goal_minutes: Optional goal in minutes (derived from the timetable
+                entry duration when ``timetable_entry_id`` is provided).
+            session: SQLAlchemy async session from the FastAPI dependency.
+            timetable_entry_id: Optional timetable entry ID to start from.
 
         Returns:
             SessionData: Created session data
         """
         try:
-            if not subject:
-                raise ValueError("Subject cannot be empty")
             if not user_id:
                 raise ValueError("User ID cannot be empty")
+            if timetable_entry_id:
+                if user_id == "guest":
+                    raise HTTPException(
+                        status_code=401,
+                        detail="Authentication required to start a study session",
+                        headers={"WWW-Authenticate": "Bearer"},
+                    )
+                subject, goal_minutes = await SessionService._resolve_study_session_params(
+                    session,
+                    user_id=user_id,
+                    timetable_entry_id=timetable_entry_id,
+                    goal_minutes=goal_minutes,
+                )
+            elif not subject:
+                raise ValueError("Subject cannot be empty")
+
+            # Lazy cleanup: complete expired sessions before any start or
+            # active-session check so they no longer block new sessions.
+            expired_ids = await SessionRepository.complete_expired_sessions(session)
+            if expired_ids:
+                # Persist the cleanup even if we end up returning the existing
+                # session (the request transaction may be rolled back).
+                await session.commit()
+
+            # Per-user advisory lock serializes the check-then-insert so
+            # concurrent starts (study or generic) yield exactly one active
+            # session per user.
+            lock_key = int.from_bytes(
+                hashlib.md5(user_id.encode("utf-8")).digest()[:8], "big", signed=True
+            )
+            await session.execute(
+                text("SELECT pg_advisory_xact_lock(:lock_key)"), {"lock_key": lock_key}
+            )
+
+            # Re-check after lazy cleanup + lock. An existing valid session is
+            # returned for extension reconciliation instead of a generic error.
+            active = await SessionRepository.get_active_by_user(session, user_id)
+            if active:
+                await session.commit()
+                return SessionService._to_session_data(active[0])
 
             session_id = SessionService.generate_session_id()
             start_time = datetime.now(timezone.utc)
@@ -124,11 +221,17 @@ class SessionService:
                 user_id=user_id,
                 goal_minutes=goal_minutes,
                 start_time=start_time,
+                timetable_entry_id=timetable_entry_id,
             )
             await session.commit()
 
             return SessionService._to_session_data(session_record)
 
+        except HTTPException:
+            # Validation errors (401/400/404) propagate unchanged so the
+            # API returns the correct status codes.
+            await session.rollback()
+            raise
         except ValueError:
             raise
         except Exception as e:
@@ -276,10 +379,17 @@ class SessionService:
         *,
         session: AsyncSession,
     ) -> List[SessionData]:
-        """Get active sessions for a specific user, newest first."""
+        """Get active sessions for a specific user, newest first.
+
+        Lazy cleanup first: expired sessions are completed and the query is
+        re-run so they never show up as active.
+        """
         try:
             if not user_id:
                 raise ValueError("User ID cannot be empty")
+            expired_ids = await SessionRepository.complete_expired_sessions(session)
+            if expired_ids:
+                await session.commit()
             sessions = await SessionRepository.get_active_by_user(session, user_id)
             return [SessionService._to_session_data(session_record) for session_record in sessions]
         except ValueError:

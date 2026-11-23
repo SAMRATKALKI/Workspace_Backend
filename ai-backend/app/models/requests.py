@@ -64,6 +64,7 @@ class SessionStartRequest(BaseModel):
     """Request model for starting a session."""
     subject: str = Field(..., description="Study subject")
     goal_minutes: Optional[int] = Field(None, ge=1, le=480, description="Goal in minutes (1-480)")
+    timetable_entry_id: Optional[str] = None
     user_id: Optional[str] = None
 
 

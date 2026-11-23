@@ -109,10 +109,13 @@ async def start_session(
             user_id=user_id,
             goal_minutes=request.goal_minutes,
             session=session,
+            timetable_entry_id=request.timetable_entry_id,
         )
 
         return SessionStartResponse(success=True, data={"session": created})
 
+    except HTTPException:
+        raise
     except ValueError as e:
         logger.warning(f"⚠️ Invalid session start request: {e}")
         raise HTTPException(status_code=400, detail=str(e))
@@ -170,6 +173,10 @@ async def get_current_focus_session(
             return FocusSessionResponse(
                 success=True,
                 session_active=True,
+                session_id=latest.id,
+                subject=latest.subject,
+                timetable_entry_id=latest.timetable_entry_id,
+                duration_minutes=latest.goal_minutes,
                 session_start=start_time,
                 elapsed_minutes=int(elapsed),
                 target_minutes=latest.goal_minutes or 120,

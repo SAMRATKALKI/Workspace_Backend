@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import List, Optional
 
 from sqlalchemy import delete, func, select
@@ -12,6 +12,13 @@ from sqlalchemy.orm import selectinload
 
 from app.models.db.daily_study_plan import DailyStudyPlan, DailyStudyPlanEntry
 from app.models.db.study_plan_template import StudyPlanTemplate, TimetableColumn
+
+# Reserved sentinel date: the web app stores the persistent timetable as the
+# user's daily plan for this date (Workspace frontend
+# client/modules/timetable/services/timetableService.js, SENTINEL_DATE =
+# '1970-01-01'). The backend extension timetable fallback must read the same
+# date so the popup shows the user's timetable instead of "no timetable".
+PERSISTENT_TIMETABLE_SENTINEL_DATE = date(1970, 1, 1)
 
 
 class StudyPlanTemplateRepository:
@@ -151,6 +158,31 @@ class DailyStudyPlanRepository:
                 )
             )
         await session.flush()
+
+    @staticmethod
+    async def get_entry_by_id(
+        session: AsyncSession, entry_id: uuid.UUID
+    ) -> Optional[DailyStudyPlanEntry]:
+        res = await session.execute(
+            select(DailyStudyPlanEntry)
+            .where(DailyStudyPlanEntry.id == entry_id)
+            .options(selectinload(DailyStudyPlanEntry.daily_plan))
+        )
+        return res.scalar_one_or_none()
+
+    @staticmethod
+    async def mark_study_block_completed(
+        session: AsyncSession, entry_id: uuid.UUID
+    ) -> None:
+        """Mark a timetable study-block entry as completed (Phase G completion)."""
+        res = await session.execute(
+            select(DailyStudyPlanEntry).where(DailyStudyPlanEntry.id == entry_id)
+        )
+        entry = res.scalar_one_or_none()
+        if entry is not None:
+            entry.completed = True
+            entry.completed_at = datetime.now(timezone.utc)
+            await session.flush()
 
     @staticmethod
     async def delete_plans_older_than(

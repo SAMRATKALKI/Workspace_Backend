@@ -61,6 +61,8 @@ class Session(Base):
     sites: Mapped[Optional[List[Dict[str, Any]]]] = mapped_column(
         JSONB, nullable=True
     )
+    # Phase G: timetable entry this session started from (null for generic sessions).
+    timetable_entry_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
 
     session_events: Mapped[List["SessionEvent"]] = relationship(
         back_populates="session"

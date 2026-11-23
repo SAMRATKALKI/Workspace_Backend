@@ -110,6 +110,17 @@ class Settings(BaseSettings):
     enable_debug_layer2_endpoint: bool = False
 
     # ============================================================
+    # Study session lifecycle
+    # ============================================================
+
+    # Sessions expire at (start_time + planned duration) + this grace period,
+    # measured with PostgreSQL server time. Marked completed, never deleted.
+    session_expiry_grace_minutes: int = 15
+    # Planned duration used when a session has no goal_minutes (generic starts
+    # via POST /session/start, or study sessions without a timetable duration).
+    session_default_duration_minutes: int = 60
+
+    # ============================================================
     # Monitoring
     # ============================================================
 

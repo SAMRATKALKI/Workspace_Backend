@@ -10,7 +10,7 @@ import uuid
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import Date, ForeignKey, Integer, String, UniqueConstraint, func
+from sqlalchemy import Boolean, Date, ForeignKey, Integer, String, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import JSONB, TIMESTAMP, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -84,5 +84,10 @@ class DailyStudyPlanEntry(Base):
     end_time: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
     cells: Mapped[Dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
     position: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # Phase G: authoritative completion flags (marked via study-session end).
+    completed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
 
     daily_plan: Mapped["DailyStudyPlan"] = relationship(back_populates="entries")

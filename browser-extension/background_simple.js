@@ -24,6 +24,13 @@ const ACTIVE_SESSION_RUNTIME_KEY = 'workspaceActiveSessionRuntime';
 const READINESS_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const BACKEND_BASE_URL = 'http://localhost:8000';
 const WARMUP_TEST_VIDEO_IDS = ['dQw4w9WgXcQ', 'rfscVS0vtbw']; // mixed/known IDs for connectivity+extraction readiness checks
+// Automatic session completion: fires when the session countdown reaches zero
+// (reuses the existing chrome.alarms system — durable across popup close and
+// service-worker restarts).
+const SESSION_COMPLETION_ALARM_NAME = 'ws-session-complete';
+// Retry delay for session completion when the backend request fails but the
+// session is still active on the backend.
+const SESSION_COMPLETION_RETRY_DELAY_MS = 60 * 1000;
 
 class WorkSpaceMonitor {
     constructor() {
@@ -37,6 +44,15 @@ class WorkSpaceMonitor {
         this.sessionActivationId = 0;
 
         this.sessionActive = false;
+        // Automatic session completion state (exactly-once guard + durable due time).
+        // completionScheduledAt is persisted in the active-session runtime so a
+        // service-worker restart can catch up on a missed completion alarm.
+        this.sessionCompleteRequested = false;
+        this.sessionCompleteScheduledAt = null;
+        // Study metadata for the active session: { entryId, subject, durationMinutes }.
+        // Derived from the backend session/timetable — used for the popup's
+        // "Current Work" line and the remaining-time countdown.
+        this.study = null;
         this.lastBlockAt = 0;
         this.currentTab = null;
         this.startTime = null;
@@ -190,6 +206,7 @@ class WorkSpaceMonitor {
         // async restore/warmup work runs (fixes delayed Layer 2 activation).
         this.setupMessageListeners();
         this.setupTabListeners();
+        this.setupSessionCompletionAlarmListener();
 
         this.readinessPromise = (async () => {
             try {
@@ -199,6 +216,13 @@ class WorkSpaceMonitor {
             }
             try {
                 await this.restoreLifecycleState();
+            } catch (e) {
+                // ignore
+            }
+            try {
+                // Reconcile with any existing active backend session so the
+                // extension never claims Ready while the backend is Active.
+                await this.reconcileExistingSession();
             } catch (e) {
                 // ignore
             }
@@ -222,7 +246,8 @@ class WorkSpaceMonitor {
                 active: this.sessionActive,
                 backendSessionId: this.backendSessionId,
                 startTime: this.startTime,
-                blockedCount: this.blockedCount
+                blockedCount: this.blockedCount,
+                study: this.study || null
             }
         };
     }
@@ -258,6 +283,8 @@ class WorkSpaceMonitor {
                         lifecycleState: 'ACTIVE',
                         lifecycleMessage: this.lifecycleMessage || 'Session active.',
                         lifecycleDetail: this.lifecycleDetail || '',
+                        study: this.study || null,
+                        completionScheduledAt: this.sessionCompleteScheduledAt,
                         persistedAt: Date.now()
                     }
                 });
@@ -328,15 +355,43 @@ class WorkSpaceMonitor {
                 this.backendSessionId = runtime.backendSessionId;
                 this.startTime = runtime.startTime || null;
                 this.blockedCount = typeof runtime.blockedCount === 'number' ? runtime.blockedCount : 0;
-                this.lifecycleState = 'ACTIVE';
-                this.lifecycleMessage = runtime.lifecycleMessage || 'Session active.';
+                this.study = runtime.study || null;
+                // Restore a pending session completion due time so a
+                // service-worker restart can catch up on a missed alarm.
+                this.sessionCompleteScheduledAt = runtime.completionScheduledAt || null;
+                // Verify the runtime against the backend: RECOVERING until
+                // reconciliation confirms the session, then ACTIVE with
+                // enforcement re-activated.
+                this.lifecycleState = 'RECOVERING';
+                this.lifecycleMessage = runtime.lifecycleMessage || 'Recovering session…';
                 this.lifecycleDetail = runtime.lifecycleDetail || '';
+                try {
+                    await this.reconcileExistingSession();
+                } catch (e) {
+                    // Reconciliation handles failures internally; never
+                    // abort worker startup here.
+                }
+                if (this.sessionActive && this.sessionCompleteScheduledAt && !this.sessionCompleteRequested) {
+                    const dueAt = this.sessionCompleteScheduledAt;
+                    if (Date.now() >= dueAt) {
+                        // The completion was due while the worker was down —
+                        // catch up immediately.
+                        this.maybeTriggerScheduledSessionCompletion();
+                    } else {
+                        // Alarms survive service-worker restarts, but re-arm
+                        // defensively in case it was lost.
+                        try {
+                            chrome.alarms.create(SESSION_COMPLETION_ALARM_NAME, { when: dueAt });
+                        } catch (e) { /* alarms unavailable in this context */ }
+                    }
+                }
             } else {
                 // Never auto-create or auto-reactivate a real session on extension load/reload.
                 this.sessionActive = false;
                 this.backendSessionId = null;
                 this.startTime = null;
                 this.blockedCount = 0;
+                this.study = null;
                 this.lifecycleState = this.readiness && this.readiness.ok ? 'READY' : 'PREPARING';
             }
             await this.persistLifecycleState();
@@ -1340,7 +1395,7 @@ class WorkSpaceMonitor {
                 }
             }
 
-            try {
+            const queryBridgeToken = async () => {
                 const tabs = await chrome.tabs.query({ url: ['http://localhost:3000/*', 'http://127.0.0.1:3000/*'] });
                 for (const tab of (tabs || [])) {
                     if (!tab || !tab.id) continue;
@@ -1354,7 +1409,18 @@ class WorkSpaceMonitor {
                         }
                     } catch (e) {}
                 }
-            } catch (e) {}
+                return null;
+            };
+
+            const token = await queryBridgeToken();
+            if (token) return token;
+
+            // The page world may not have posted a fresh snapshot yet — retry
+            // once so a genuinely signed-in user gets their token on the second pass.
+            if (!forceRefresh) {
+                const retried = await queryBridgeToken();
+                if (retried) return retried;
+            }
 
             return this.extensionAuth && this.extensionAuth.token ? this.extensionAuth.token : null;
         } catch (e) {
@@ -1370,6 +1436,62 @@ class WorkSpaceMonitor {
             if (token) headers.set('Authorization', `Bearer ${token}`);
         }
         return fetch(input, { ...init, headers });
+    }
+
+    /**
+     * Fetch the authenticated user's timetable for the popup session
+     * selector: GET /study-plans/timetable (today's plan, then the persistent
+     * sentinel plan written by the web app).
+     *
+     * Returns a normalized payload:
+     *   { success: true, hasTimetable, hasPlan, blocks, breaks, nextStudy }
+     * or:
+     *   { success: false, error: 'auth'|'backend'|'network'|'invalid', message }
+     * Auth/backend/network/envelope-invalid failures are distinguished so the
+     * popup shows the correct state instead of an empty timetable.
+     */
+    async openSessionSelector() {
+        let response;
+        try {
+            response = await this.fetchBackend('http://localhost:8000/study-plans/timetable', { method: 'GET' });
+            if (response && (response.status === 401 || response.status === 403) &&
+                this.extensionAuth && this.extensionAuth.status === 'authenticated') {
+                // The attached token may be missing or stale — force a token
+                // refresh and retry once before reporting an auth error.
+                await this.getExtensionAuthToken(true).catch(() => null);
+                response = await this.fetchBackend('http://localhost:8000/study-plans/timetable', { method: 'GET' });
+            }
+        } catch (err) {
+            return { success: false, error: 'network', message: err && err.message ? err.message : 'Could not reach the WorkSpace backend.' };
+        }
+        if (!response) {
+            return { success: false, error: 'network', message: 'Could not reach the WorkSpace backend.' };
+        }
+        if (response.status === 401 || response.status === 403) {
+            return { success: false, error: 'auth', message: 'Sign in to WorkSpace to view your schedule.' };
+        }
+        if (!response.ok) {
+            return { success: false, error: 'backend', message: `Backend error (HTTP ${response.status}).` };
+        }
+        let data;
+        try {
+            data = await response.json();
+        } catch (err) {
+            return { success: false, error: 'invalid', message: 'Invalid JSON response from the WorkSpace backend.' };
+        }
+        const inner = (data && data.data) || {};
+        if (!data || data.success === false || !Array.isArray(inner.study_blocks)) {
+            return { success: false, error: 'invalid', message: 'Unexpected response from the WorkSpace backend.' };
+        }
+        const nextStudy = (inner.next_study_block && inner.next_study_block.id) ? inner.next_study_block : null;
+        return {
+            success: true,
+            hasTimetable: inner.has_timetable === true,
+            hasPlan: inner.has_plan === true,
+            blocks: inner.study_blocks,
+            breaks: Array.isArray(inner.breaks) ? inner.breaks : [],
+            nextStudy
+        };
     }
 
     async updateExtensionAuthState(auth, persist = true) {
@@ -1504,13 +1626,16 @@ class WorkSpaceMonitor {
             switch (action) {
                 case 'start_session':
                 case 'session_started':
-                    return respond(this.enqueueLifecycleOperation(() => this.startSession()));
+                    return respond(this.enqueueLifecycleOperation(() => this.startSession(message)));
                 case 'stop_session':
                 case 'session_stopped':
                     return respond(this.enqueueLifecycleOperation(() => this.stopSession()));
                 case 'get_status':
                     return respond((async () => {
                         await this.readinessPromise;
+                        // Reconcile on popup open: adopt a valid backend
+                        // session (never create during reconciliation).
+                        try { await this.reconcileExistingSession(); } catch (e) { /* handled internally */ }
                         return { success: true, state: this.getPublicState(), auth: this.getPublicAuthState() };
                     })());
                 case 'get_auth_status':
@@ -1519,6 +1644,8 @@ class WorkSpaceMonitor {
                         try { await this.refreshAuthFromWebTabs(); } catch (e) {}
                         return { success: true, auth: this.getPublicAuthState() };
                     })());
+                case 'open_session_selector':
+                    return respond((async () => this.openSessionSelector())());
                 case 'ws_web_auth_state':
                     return respond((async () => {
                         if (message.auth) {
@@ -2003,14 +2130,19 @@ class WorkSpaceMonitor {
         await Promise.allSettled(evaluations);
     }
 
-    async createBackendSession() {
+    async createBackendSession(timetableEntryId = null) {
         const controller = typeof AbortController === 'function' ? new AbortController() : null;
         const timeoutId = controller ? setTimeout(() => controller.abort(), 8000) : null;
+        // Study sessions send only the timetable entry ID — the backend derives
+        // subject, duration and other trusted session info from the database.
+        const body = timetableEntryId
+            ? { timetable_entry_id: timetableEntryId, subject: 'WorkSpace Focus Session' }
+            : { subject: 'WorkSpace Focus Session', goal_minutes: 60 };
         try {
             const response = await this.fetchBackend(`${BACKEND_BASE_URL}/session/start`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ subject: 'WorkSpace Focus Session', goal_minutes: 60 }),
+                body: JSON.stringify(body),
                 signal: controller ? controller.signal : undefined
             });
             const text = await response.text();
@@ -2067,7 +2199,123 @@ class WorkSpaceMonitor {
         }
     }
 
-    async startSession() {
+    /**
+     * Whether browser enforcement is active for a confirmed session:
+     * sessionActive plus lifecycle ACTIVE.
+     */
+    enforcementActive() {
+        return !!(this.sessionActive && this.lifecycleState === 'ACTIVE');
+    }
+
+    /**
+     * Reconcile with the backend over GET /session/focus/current:
+     *
+     *  - Backend reports an active session:
+     *      same session ID as local runtime → verify runtime + enforcement
+     *        (idempotent no-op when already ACTIVE);
+     *      missing/different runtime or unenforced → RECOVERING → restore
+     *        metadata + deadline → persist runtime → evaluate existing tabs
+     *        → activate enforcement → ACTIVE.
+     *      never creates a new session.
+     *  - Backend reports no active session → clears a stale local adoption
+     *    (READY/DEGRADED).
+     *  - Backend error while a session is believed active → explicit ERROR.
+     *
+     * Returns true when the extension now believes a session is active.
+     */
+    async reconcileExistingSession() {
+        try {
+            const response = await this.fetchBackend(`${BACKEND_BASE_URL}/session/focus/current`);
+            if (!response || !response.ok) {
+                if (this.sessionActive) {
+                    // Explicit recovery failure — never show READY while a
+                    // valid backend session remains unverified.
+                    const detail = (response && response.status) ? `HTTP ${response.status}` : 'backend unreachable';
+                    await this.setLifecycleState('ERROR', 'Session recovery failed.', `Could not verify the backend session: ${detail}`);
+                }
+                return this.sessionActive;
+            }
+            const data = await response.json();
+            if (!data || data.session_active !== true) {
+                if (this.sessionActive && this.backendSessionId) {
+                    // Backend has no active session — clear stale adoption.
+                    this.sessionActive = false;
+                    this.backendSessionId = null;
+                    this.startTime = null;
+                    this.study = null;
+                    await this.clearActiveSessionRuntime();
+                    const readinessOk = this.readiness && this.readiness.ok;
+                    await this.setLifecycleState(
+                        readinessOk ? 'READY' : 'DEGRADED',
+                        readinessOk ? 'Ready to start' : 'System not ready.',
+                        'No active session on the backend — cleared local adoption.'
+                    );
+                }
+                return false;
+            }
+
+            const backendId = data.session_id || null;
+            const sameSession = !!(
+                this.sessionActive &&
+                backendId &&
+                this.backendSessionId === backendId
+            );
+            if (sameSession && this.enforcementActive()) {
+                if (this.lifecycleState === 'RECOVERING') {
+                    await this.setLifecycleState('ACTIVE', 'Session active.', 'Verified existing active session.');
+                    await this.persistActiveSessionRuntime();
+                }
+                // Catch-up: a completion was due while unverified (e.g. popup
+                // opened late) — trigger it now if past its due time.
+                this.maybeTriggerScheduledSessionCompletion();
+                return true;
+            }
+
+            // Missing/different runtime or unenforced → RECOVERING.
+            await this.setLifecycleState('RECOVERING', 'Recovering session…', 'Restoring session state.');
+
+            // Restore metadata + deadline from the backend session.
+            this.sessionActive = true;
+            this.backendSessionId = backendId || this.backendSessionId || null;
+            const startedAt = data.session_start ? Date.parse(data.session_start) : null;
+            this.startTime = Number.isFinite(startedAt) ? startedAt : Date.now();
+            this.blockedCount = 0;
+            this.study = {
+                entryId: data.timetable_entry_id || null,
+                subject: typeof data.subject === 'string' && data.subject ? data.subject : null,
+                durationMinutes: Number.isFinite(data.duration_minutes) && data.duration_minutes > 0 ? Number(data.duration_minutes) : null,
+                // Restored deadline: restored start time + planned duration.
+                deadlineMs: (
+                    Number.isFinite(data.duration_minutes) &&
+                    data.duration_minutes > 0 &&
+                    Number.isFinite(this.startTime)
+                )
+                    ? this.startTime + Number(data.duration_minutes) * 60000
+                    : null
+            };
+
+            // Persist the runtime, activate enforcement, then evaluate
+            // already-open tabs via the production activation path.
+            this.sessionActivationId += 1;
+            await this.setLifecycleState('ACTIVE', 'Session active.', 'Reconciled with an existing active session.');
+            await this.persistActiveSessionRuntime();
+            await this.evaluateExistingTabsAfterActivation(this.sessionActivationId);
+            // A restored/adopted session still needs completion scheduled.
+            await this.scheduleSessionCompletion();
+            this.maybeTriggerScheduledSessionCompletion();
+            console.log(`🔄 Reconciled existing active session: ${this.backendSessionId}`);
+            return true;
+        } catch (err) {
+            console.log('❌ Reconciliation check failed:', err && err.message);
+            if (this.sessionActive) {
+                const detail = err && err.message ? err.message : String(err);
+                await this.setLifecycleState('ERROR', 'Session recovery failed.', `Could not verify the backend session: ${detail}`);
+            }
+            return this.sessionActive;
+        }
+    }
+
+    async startSession(message = {}) {
         try {
             if (this.sessionActive || this.lifecycleState === 'ACTIVE') {
                 return { success: true, alreadyActive: true, state: this.getPublicState() };
@@ -2082,15 +2330,30 @@ class WorkSpaceMonitor {
                 }
             }
 
+            // Adopt an existing active backend session instead of conflicting with it.
+            if (await this.reconcileExistingSession()) {
+                return { success: true, alreadyActive: true, state: this.getPublicState() };
+            }
+
             await this.setLifecycleState('STARTING', 'Starting session...', 'Creating backend session. Monitoring will activate after confirmation.');
 
-            const created = await this.createBackendSession();
+            const timetableEntryId = typeof message.timetable_entry_id === 'string' && message.timetable_entry_id.trim()
+                ? message.timetable_entry_id.trim()
+                : null;
+            const created = await this.createBackendSession(timetableEntryId);
 
             // Activate prepared monitoring (lightweight; no warm-up rerun)
             this.sessionActivationId += 1;
             this.backendSessionId = created.id;
             this.sessionActive = true;
             this.startTime = Date.now();
+            // Study metadata from the backend session (subject/duration derived
+            // from the timetable entry by the backend).
+            this.study = {
+                entryId: (created && created.timetable_entry_id) || timetableEntryId || null,
+                subject: created && typeof created.subject === 'string' && created.subject ? created.subject : null,
+                durationMinutes: created && Number.isFinite(created.goal_minutes) && created.goal_minutes > 0 ? Number(created.goal_minutes) : null
+            };
             this.blockedCount = 0;
             this.lastBlockAt = 0;
             this.blockedSitesList = [];
@@ -2106,12 +2369,27 @@ class WorkSpaceMonitor {
             // This runs only after backend session creation succeeded and lifecycle is ACTIVE.
             await this.evaluateExistingTabsAfterActivation(this.sessionActivationId);
 
+            // Schedule automatic session completion: when the countdown
+            // reaches zero, complete the backend session and notify the user
+            // of their upcoming break.
+            this.sessionCompleteRequested = false;
+            await this.scheduleSessionCompletion();
+
             return { success: true, session: created, state: this.getPublicState() };
         } catch (error) {
             console.log('❌ Failed to start session:', error && error.message);
+            // A timeout does not prove the backend failed to create the
+            // session — reconcile with the backend before failing or retrying.
+            try {
+                const adopted = await this.reconcileExistingSession();
+                if (adopted && this.sessionActive) {
+                    return { success: true, alreadyActive: true, state: this.getPublicState() };
+                }
+            } catch (e) { /* reconcile handles failures internally */ }
             this.sessionActive = false;
             this.backendSessionId = null;
             this.startTime = null;
+            this.study = null;
             const detail = error && error.message ? error.message : String(error);
             const readinessOk = this.readiness && this.readiness.ok;
             await this.setLifecycleState(
@@ -2152,6 +2430,10 @@ class WorkSpaceMonitor {
 
             try { await this.stopCameraMonitoring(); } catch (e) {}
 
+            // User-initiated stop: the session must not be auto-completed
+            // afterwards — mark completion requested and drop the alarm.
+            await this.cancelSessionCompletion();
+
             // Save local session summary for analytics (legacy local behavior)
             await this.saveSessionDataLocal(sessionIdToEnd);
 
@@ -2170,6 +2452,7 @@ class WorkSpaceMonitor {
             this.backendSessionId = null;
             this.startTime = null;
             this.blockedCount = 0;
+            this.study = null;
             this.focusScores = [];
             this.postureScores = [];
             this.blockedSitesList = [];
@@ -2189,6 +2472,258 @@ class WorkSpaceMonitor {
             await this.setLifecycleState('ERROR', 'Stop failed.', error && error.message ? error.message : String(error));
             return { success: false, error: error && error.message ? error.message : String(error), state: this.getPublicState() };
         }
+    }
+
+    // ---- Automatic session completion (countdown-zero completion + break notification) ----
+
+    /**
+     * Register the service-worker alarm listener for session completion.
+     * chrome.alarms are durable across popup close and SW restarts; the
+     * shared alarm name means re-scheduling replaces the pending alarm.
+     */
+    setupSessionCompletionAlarmListener() {
+        try {
+            if (chrome.alarms && chrome.alarms.onAlarm && typeof chrome.alarms.onAlarm.addListener === 'function') {
+                chrome.alarms.onAlarm.addListener((alarm) => {
+                    if (alarm && alarm.name === SESSION_COMPLETION_ALARM_NAME) {
+                        void this.triggerSessionCompletion('alarm');
+                    }
+                });
+            }
+        } catch (e) {
+            console.log('[Lifecycle] Failed to register session-completion alarm listener:', e && e.message);
+        }
+    }
+
+    /**
+     * Schedule automatic session completion: when the session countdown
+     * reaches zero, complete the backend session and notify the user of
+     * their upcoming break. Reuses chrome.alarms (durable across popup close
+     * and SW restarts) and persists the due time in the active-session
+     * runtime so a restart can catch up on a missed alarm.
+     */
+    async scheduleSessionCompletion() {
+        const durationMs = (this.study && typeof this.study.durationMinutes === 'number' && this.study.durationMinutes > 0)
+            ? this.study.durationMinutes * 60000
+            : 0;
+        if (!this.sessionActive || !this.backendSessionId || durationMs <= 0) {
+            // No completable session — mark the completion slot used so the
+            // catch-up path doesn't schedule a stale alarm later.
+            this.sessionCompleteRequested = true;
+            this.sessionCompleteScheduledAt = null;
+            return;
+        }
+        if (typeof this.sessionCompleteScheduledAt !== 'number' || this.sessionCompleteScheduledAt < Date.now()) {
+            // No future schedule is pending — arm a fresh one. A restored
+            // (runtime-persisted) future schedule is kept; the catch-up path
+            // (maybeTriggerScheduledSessionCompletion) fires it if it is past.
+            const startMs = (typeof this.startTime === 'number' && this.startTime > 0) ? this.startTime : Date.now();
+            this.sessionCompleteScheduledAt = startMs + durationMs;
+            try {
+                if (chrome.alarms && typeof chrome.alarms.create === 'function') {
+                    chrome.alarms.create(SESSION_COMPLETION_ALARM_NAME, { when: this.sessionCompleteScheduledAt });
+                }
+            } catch (e) { /* alarms unavailable in this context */ }
+        }
+        // Note: sessionCompleteRequested is intentionally not reset here — a
+        // completion attempt (or retry) may already be in flight for this
+        // session, and the catch-up path must not double-trigger it.
+        await this.persistActiveSessionRuntime();
+        console.log(`⏰ Session completion scheduled: ${new Date(this.sessionCompleteScheduledAt).toISOString()}`);
+    }
+
+    async scheduleSessionCompletionRetry() {
+        const dueAt = Date.now() + SESSION_COMPLETION_RETRY_DELAY_MS;
+        this.sessionCompleteScheduledAt = dueAt;
+        try {
+            if (chrome.alarms && typeof chrome.alarms.create === 'function') {
+                chrome.alarms.create(SESSION_COMPLETION_ALARM_NAME, { when: dueAt });
+            }
+            await this.persistActiveSessionRuntime();
+        } catch (e) {
+            console.log('[Lifecycle] Failed to schedule session completion retry:', e && e.message);
+        }
+    }
+
+    async cancelSessionCompletion() {
+        this.sessionCompleteRequested = true;
+        this.sessionCompleteScheduledAt = null;
+        try {
+            if (chrome.alarms && typeof chrome.alarms.clear === 'function') {
+                chrome.alarms.clear(SESSION_COMPLETION_ALARM_NAME);
+            }
+        } catch (e) { /* alarms unavailable in this context */ }
+    }
+
+    /**
+     * If a session completion is due and pending (restore/catch-up paths),
+     * trigger it now. Guarded by sessionCompleteRequested so duplicate
+     * triggers cannot double-complete a session.
+     */
+    maybeTriggerScheduledSessionCompletion() {
+        if (
+            !this.sessionCompleteRequested &&
+            this.sessionActive &&
+            this.lifecycleState === 'ACTIVE' &&
+            this.sessionCompleteScheduledAt &&
+            Date.now() >= this.sessionCompleteScheduledAt
+        ) {
+            void this.triggerSessionCompletion('catchup');
+        }
+    }
+
+    /**
+     * Trigger automatic session completion when the countdown reaches zero.
+     * Completes the backend session exactly once per session; on failure it
+     * reconciles with the backend and safely retries (the backend completion
+     * is idempotent, so a late retry cannot create duplicates).
+     */
+    async triggerSessionCompletion(reason = 'countdown') {
+        if (this.sessionCompleteRequested) return;
+        if (!this.sessionActive || this.lifecycleState !== 'ACTIVE') return;
+        const sessionId = this.backendSessionId;
+        if (!sessionId) return;
+
+        // Mark requested up front so timer duplicates, popup re-triggers and
+        // service-worker restarts cannot double-complete the same session.
+        this.sessionCompleteRequested = true;
+        console.log(`⏰ Triggering session completion (${reason}): ${sessionId}`);
+
+        const snapshot = {
+            focusScores: [...this.focusScores],
+            avgFocus: this.getAverageScore(this.focusScores),
+            timeline: [],
+            sites: (this.blockedSitesList || []).map((site) => ({ site }))
+        };
+        try {
+            await this.endBackendSession(sessionId, snapshot);
+            await this.completeSessionAfterCompletion(sessionId);
+        } catch (err) {
+            // Reconcile with the backend before retrying: if the session is
+            // still active there (e.g. the request timed out after commit),
+            // retry; if the backend already completed it, clear locally.
+            const stillActive = await this.reconcileExistingSession();
+            if (stillActive && this.sessionActive && this.lifecycleState === 'ACTIVE') {
+                this.sessionCompleteRequested = false;
+                await this.scheduleSessionCompletionRetry();
+            } else {
+                await this.completeSessionAfterCompletion(sessionId);
+            }
+        }
+    }
+
+    /**
+     * After a successful backend completion: clear the runtime, deactivate
+     * enforcement and transition to READY, then show the completion
+     * notification (actual timetable break duration when available).
+     */
+    async completeSessionAfterCompletion(sessionId) {
+        const subject = (this.study && typeof this.study.subject === 'string' && this.study.subject) || '';
+        const entryId = this.study && this.study.entryId ? this.study.entryId : null;
+        const subjectText = subject || 'Your session';
+
+        // Deactivate enforcement first and prevent new session events/enforcement.
+        await this.cancelSessionCompletion();
+        this.sessionActivationId += 1;
+        this.sessionActive = false;
+        this.backendSessionId = null;
+        this.startTime = null;
+        this.study = null;
+        this.blockedCount = 0;
+        this.processingTabs.clear();
+        this.blockingTimers.forEach(timer => clearTimeout(timer));
+        this.blockingTimers.clear();
+        this.monitoringTimers.forEach(timer => clearTimeout(timer));
+        this.monitoringTimers.clear();
+
+        await this.clearActiveSessionRuntime();
+        await this.setLifecycleState('READY', 'All systems ready.', 'Study session completed.');
+
+        await this.showCompletionNotification(sessionId, subjectText, entryId);
+        console.log(`✅ Session completed: ${sessionId}`);
+    }
+
+    /**
+     * Show the completion notification. The break duration comes from the
+     * user's timetable when available (see fetchCompletedSessionBreakMinutes);
+     * when no valid break exists a generic message is shown without inventing
+     * a duration. Never blocks on timetable retrieval: a timetable failure
+     * only means the generic message.
+     */
+    async showCompletionNotification(sessionId, subjectText, entryId) {
+        let breakMinutes = null;
+        try {
+            breakMinutes = await this.fetchCompletedSessionBreakMinutes(entryId);
+        } catch (e) {
+            console.log('[Lifecycle] Timetable break lookup failed; using generic completion message:', e && e.message);
+        }
+        const message = breakMinutes
+            ? `Great job! Your ${subjectText} session is complete. Enjoy your ${breakMinutes}-minute break!`
+            : `Great job! Your ${subjectText} session is complete. Enjoy your break!`;
+        try {
+            // iconUrl is REQUIRED for type:'basic' in Chrome; omit → notification silently fails
+            chrome.notifications.create(
+                `ws-session-complete-${sessionId}`,
+                {
+                    type: 'basic',
+                    iconUrl: chrome.runtime.getURL('icons/icon48.png'),
+                    title: 'Study session complete',
+                    message,
+                    silent: false
+                },
+                (id) => {
+                    if (chrome.runtime.lastError) {
+                        console.log('[Lifecycle] Completion notification failed:', chrome.runtime.lastError.message);
+                    } else {
+                        console.log('[Lifecycle] Completion notification shown:', id);
+                    }
+                }
+            );
+        } catch (e) {
+            console.log('[Lifecycle] Completion notification exception:', e && e.message);
+        }
+    }
+
+    /**
+     * Retrieve the actual break duration for a completed study session from
+     * the user's timetable (GET /study-plans/timetable). Returns null when
+     * the timetable or break data is unavailable — never a fabricated value.
+     */
+    async fetchCompletedSessionBreakMinutes(entryId) {
+        try {
+            const result = await this.openSessionSelector();
+            if (!result || result.success !== true) return null;
+            return this.findBreakDurationForCompletedSession(result.blocks, result.breaks, entryId);
+        } catch (e) {
+            console.log('[Lifecycle] Failed to fetch timetable break for completed session:', e && e.message);
+            return null;
+        }
+    }
+
+    /**
+     * Pick the break duration associated with the completed study block:
+     * prefers the break that follows it (break_after_id), falling back to the
+     * first (next scheduled) break in the timetable. Returns 0 when no valid
+     * break exists. Pure function over timetable data (entries are ordered
+     * by sequence, so "next scheduled" = first break in the ordered list).
+     */
+    findBreakDurationForCompletedSession(blocks, breaks, entryId) {
+        const list = Array.isArray(breaks) ? breaks : [];
+        const blockList = Array.isArray(blocks) ? blocks : [];
+        const validDuration = (d) => typeof d === 'number' && Number.isFinite(d) && d > 0;
+
+        if (entryId) {
+            const block = blockList.find((b) => b && b.id === entryId);
+            if (block && block.break_after_id) {
+                const entry = list.find((b) => b && b.id === block.break_after_id);
+                if (entry && validDuration(entry.duration_minutes)) {
+                    return Math.floor(entry.duration_minutes);
+                }
+            }
+        }
+        // Fallback: the next scheduled break in the timetable sequence.
+        const first = list.find((b) => b && validDuration(b.duration_minutes));
+        return first ? Math.floor(first.duration_minutes) : 0;
     }
 
     async saveSessionDataLocal(backendSessionId = null) {

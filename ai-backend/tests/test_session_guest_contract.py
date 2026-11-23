@@ -150,9 +150,10 @@ def test_guest_start_ignores_client_user_id_and_uses_guest():
     calls = {}
     db = AsyncMock()
 
-    async def fake_create(*, subject, user_id, goal_minutes, session):
+    async def fake_create(*, subject, user_id, goal_minutes, session, timetable_entry_id=None):
         calls["user_id"] = user_id
         calls["subject"] = subject
+        calls["timetable_entry_id"] = timetable_entry_id
         return created
 
     with patch.object(SessionService, "create_session", side_effect=fake_create):
@@ -165,6 +166,7 @@ def test_guest_start_ignores_client_user_id_and_uses_guest():
                 session=db,
             )
         )
+    assert calls["timetable_entry_id"] is None
     assert calls["user_id"] == "guest"
     assert resp.data["session"].id.startswith("session_")
 
@@ -219,8 +221,9 @@ def test_authenticated_start_uses_verified_identity():
     created = _session_data("session_" + "d" * 32, "user_clerk_1")
     calls = {}
 
-    async def fake_create(*, subject, user_id, goal_minutes, session):
+    async def fake_create(*, subject, user_id, goal_minutes, session, timetable_entry_id=None):
         calls["user_id"] = user_id
+        calls["timetable_entry_id"] = timetable_entry_id
         return created
 
     with patch.object(SessionService, "create_session", side_effect=fake_create):
@@ -232,6 +235,7 @@ def test_authenticated_start_uses_verified_identity():
             )
         )
     assert calls["user_id"] == "user_clerk_1"
+    assert calls["timetable_entry_id"] is None
 
 
 def test_authenticated_get_own_session():
@@ -447,12 +451,21 @@ def test_successful_create_commits():
             "scores": [],
             "timeline": [],
             "sites": [],
+            "timetable_entry_id": None,
         },
     )()
     with patch(
         "app.services.session_service.SessionRepository.create",
         new_callable=AsyncMock,
         return_value=record,
+    ), patch(
+        "app.services.session_service.SessionRepository.complete_expired_sessions",
+        new_callable=AsyncMock,
+        return_value=[],
+    ), patch(
+        "app.services.session_service.SessionRepository.get_active_by_user",
+        new_callable=AsyncMock,
+        return_value=[],
     ):
         res = run(
             SessionService.create_session(subject="x", user_id="guest", goal_minutes=1, session=db)

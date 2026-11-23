@@ -176,3 +176,22 @@ async def update_daily_plan(
         session, user_id=user.id, plan_id=pid, entries=entries
     )
     return {"success": True, "data": {"daily_plan": plan}}
+
+
+@router.get("/timetable")
+async def get_timetable_for_extension(
+    clerk_user_id: str = Depends(require_authenticated_clerk_user),
+    session: AsyncSession = Depends(get_db),
+):
+    """
+    Timetable for the extension popup's session selector (Phase G).
+
+    Returns the authenticated user's study blocks, break entries, and the
+    next incomplete study block. Timetable ownership is scoped to the
+    authenticated user; client-supplied user IDs are never trusted.
+    """
+    user = await UserService.get_or_create_internal_user(session, clerk_user_id)
+    timetable = await StudyPlanService.get_timetable_for_extension(
+        session, user_id=user.id
+    )
+    return {"success": True, "data": timetable}

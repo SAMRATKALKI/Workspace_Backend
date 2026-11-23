@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.db.daily_study_plan import DailyStudyPlan
 from app.models.db.study_plan_template import StudyPlanTemplate
 from app.repositories.study_plan_repository import (
+    PERSISTENT_TIMETABLE_SENTINEL_DATE,
     DailyStudyPlanRepository,
     StudyPlanTemplateRepository,
 )
@@ -254,6 +255,152 @@ class StudyPlanService:
         except Exception:
             await session.rollback()
             raise
+
+
+    # ------------------------------------------------------------------
+    # Extension timetable read (Phase G: timetable read for the popup)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _time_to_minutes(value: Optional[str]) -> int:
+        """Parse an 'HH:MM' string to minutes since midnight (0 when missing/malformed)."""
+        if not value:
+            return 0
+        try:
+            parts = str(value).split(":")
+            hours = int(parts[0])
+            minutes = int(parts[1]) if len(parts) > 1 else 0
+            return max(0, hours * 60 + minutes)
+        except (ValueError, IndexError):
+            return 0
+
+    @staticmethod
+    def _entry_duration_minutes(start_time: Optional[str], end_time: Optional[str]) -> int:
+        """Duration between an entry's 'HH:MM' start/end strings (0 when missing/malformed)."""
+        if not start_time or not end_time:
+            return 0
+        return max(
+            0,
+            StudyPlanService._time_to_minutes(end_time)
+            - StudyPlanService._time_to_minutes(start_time),
+        )
+
+    @staticmethod
+    def serialize_timetable_subject(entry) -> str:
+        """Best-effort subject text from a timetable entry's cells (web app contract: cells.work.value)."""
+        cells = entry.cells if isinstance(entry.cells, dict) else {}
+        subject = ""
+        work = cells.get("work")
+        if isinstance(work, dict) and isinstance(work.get("value"), str):
+            subject = work["value"]
+        elif isinstance(work, str):
+            subject = work
+        if not subject:
+            for value in cells.values():
+                candidate = value.get("value") if isinstance(value, dict) else value
+                if isinstance(candidate, str) and candidate.strip():
+                    subject = candidate
+                    break
+        return subject or ""
+
+    @staticmethod
+    def entry_duration_minutes(entry) -> int:
+        """Duration between a timetable entry's 'HH:MM' start/end times (0 when missing/malformed)."""
+        return StudyPlanService._entry_duration_minutes(
+            entry.start_time, entry.end_time
+        )
+
+    @staticmethod
+    def _serialize_timetable_block(entry) -> dict[str, Any]:
+        """Serialize a study-block timetable entry for the extension popup selector."""
+        start_time = entry.start_time or None
+        end_time = entry.end_time or None
+        completed = bool(getattr(entry, "completed", False) or False)
+        return {
+            "id": str(entry.id),
+            "subject": StudyPlanService.serialize_timetable_subject(entry),
+            "scheduled_start": start_time,
+            "scheduled_end": end_time,
+            "duration_minutes": StudyPlanService.entry_duration_minutes(entry),
+            "completed": completed,
+        }
+
+    @staticmethod
+    async def get_timetable_for_extension(
+        session: AsyncSession, *, user_id: uuid.UUID
+    ) -> dict[str, Any]:
+        """Read the user's timetable for the extension popup's session selector.
+
+        Retrieval precedence (existing contract):
+          1. The user's plan for today (UTC), when one exists.
+          2. The persistent timetable written by the web app (sentinel date),
+             when no today plan exists.
+          3. No timetable.
+
+        Returns the serialized study blocks (``entry_type == "session"``),
+        break entries, the first incomplete study block (``next_study_block``)
+        and a ``has_timetable`` flag that is true only when the resolved plan
+        contains at least one study block.
+        """
+        today = datetime.now(timezone.utc).date()
+        plan = await DailyStudyPlanRepository.get_by_user_and_date(session, user_id, today)
+        has_plan = plan is not None
+        if plan is None:
+            plan = await DailyStudyPlanRepository.get_by_user_and_date(
+                session, user_id, PERSISTENT_TIMETABLE_SENTINEL_DATE
+            )
+            has_plan = plan is not None
+
+        if plan is None:
+            return {
+                "has_timetable": False,
+                "has_plan": False,
+                "study_blocks": [],
+                "breaks": [],
+                "next_study_block": None,
+            }
+
+        entries = sorted(plan.entries or [], key=lambda e: (e.position or 0, str(e.id)))
+
+        study_blocks: list[dict[str, Any]] = []
+        for index, entry in enumerate(entries):
+            if entry.entry_type != "session":
+                continue
+            block = StudyPlanService._serialize_timetable_block(entry)
+            # Resolve the break that follows this study block in the sequence.
+            break_after_id = None
+            for following in entries[index + 1:]:
+                if following.entry_type == "break":
+                    break_after_id = str(following.id)
+                    break
+            block["break_after_id"] = break_after_id
+            study_blocks.append(block)
+
+        next_study_block = None
+        for entry in entries:
+            if entry.entry_type != "session":
+                continue
+            if not entry.completed:
+                next_study_block = StudyPlanService._serialize_timetable_block(entry)
+                break
+
+        return {
+            "has_timetable": len(study_blocks) > 0,
+            "has_plan": has_plan,
+            "study_blocks": study_blocks,
+            "breaks": [
+                {
+                    "id": str(b.id),
+                    "entry_type": b.entry_type,
+                    "duration_minutes": StudyPlanService._entry_duration_minutes(
+                        b.start_time, b.end_time
+                    ),
+                }
+                for b in entries
+                if b.entry_type == "break"
+            ],
+            "next_study_block": next_study_block,
+        }
 
 
 class RetentionService:
