@@ -320,6 +320,8 @@ class PopupController {
   }
 
   async startSession() {
+    // A completed timetable selection must not start a session.
+    if (this.selectorSelected && this.isBlockCompleted(this.selectorSelected.id)) return;
     const btn = this.els.startBtn;
     if (btn) btn.disabled = true;
     try {
@@ -401,9 +403,18 @@ class PopupController {
     this.render();
   }
 
+  // Backend `completed` flag is authoritative; never start a completed entry.
+  isBlockCompleted(id) {
+    if (!id) return false;
+    const block = (this.selectorBlocks || []).find(b => b && b.id === id);
+    return !!(block && block.completed);
+  }
+
   getStartDisabled() {
     if (this.selectorStarting) return true;                 // duplicate-click guard
-    if (this.selectorSelected) return false;                // valid selection enables start
+    if (this.selectorSelected) {
+      return this.isBlockCompleted(this.selectorSelected.id); // completed cannot start
+    }
     if (this.selectorState === 'entries' || this.selectorState === 'loading') return true; // selector open, no selection
     const state = this.state || {};
     const isReady = state.lifecycleState === 'READY';
@@ -419,6 +430,7 @@ class PopupController {
   async startStudySession() {
     const block = this.selectorSelected;
     if (!block || this.selectorStarting) return;
+    if (this.isBlockCompleted(block.id)) return; // disable start for completed entry
     this.selectorStarting = true;
     this.selectorErrorMessage = '';
     this.renderTimetableSelector();
@@ -506,10 +518,12 @@ class PopupController {
   renderTimetableBlocks(list, blocks) {
     list.textContent = '';
     for (const block of blocks || []) {
-      const isSelected = !!this.selectorSelected && this.selectorSelected.id === block.id;
+      const isSelected = !block.completed && !!this.selectorSelected && this.selectorSelected.id === block.id;
       const item = document.createElement('div');
       item.className = 'timetable-item' + (block.completed ? ' completed' : '') + (isSelected ? ' selected' : '');
       item.setAttribute('data-entry-id', block.id);
+      item.setAttribute('aria-disabled', block.completed ? 'true' : 'false');
+      if (block.completed) item.classList.add('non-clickable');
       const title = document.createElement('div');
       title.className = 'timetable-item-title';
       title.textContent = block.subject || 'Study session';

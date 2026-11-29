@@ -6,17 +6,19 @@ retrieving, updating, and listing study sessions.
 """
 
 import logging
-from datetime import datetime
+from datetime import date, datetime, timedelta, timezone as dt_timezone
 from typing import Any, Dict, Optional, Tuple
+from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.auth import get_optional_user, verify_clerk_token
+from app.core.auth import get_current_user, get_optional_user, verify_clerk_token
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.models.requests import SessionEndRequest, SessionStartRequest
 from app.models.responses import (
+    DailyStudyTimeResponse,
     FocusSessionResponse,
     SessionEndResponse,
     SessionGetResponse,
@@ -239,6 +241,66 @@ async def get_user_sessions(
     except Exception as e:
         logger.error(f"❌ Failed to get user sessions: {e}")
         raise HTTPException(status_code=500, detail="Failed to retrieve sessions")
+
+
+@router.get("/analytics/daily-study-time", response_model=DailyStudyTimeResponse)
+async def get_daily_study_time(
+    from_date: Optional[date] = Query(None, alias="from"),
+    to_date: Optional[date] = Query(None, alias="to"),
+    timezone_name: str = Query("UTC", alias="timezone"),
+    caller=Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Daily actual study duration per calendar day (Consistency Over Time).
+
+    Authenticated (Clerk); identity = ``claims.sub``; never client-supplied.
+    ``from``/``to`` inclusive; default ``to-365d``..``today-in-tz``;
+    ``timezone`` IANA (default ``UTC``; invalid -> 422). PostgreSQL aggregation
+    of completed sessions (``end_time - start_time`` clamped >= 0;
+    ``end_time > start_time``; whole duration on day of ``start_time`` in
+    ``timezone``); ``generate_series`` zero-fill; contiguous ascending;
+    deterministic ``completion_level`` 0..4; ``daily_target_minutes`` from
+    ``study_goals`` when present. No fabricated data; strict user isolation.
+    Registered before ``/{session_id}``.
+    """
+    claims = caller or {}
+    clerk_sub = claims.get("sub")
+    if not clerk_sub:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or missing authentication token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    try:
+        tz = ZoneInfo(timezone_name)
+    except Exception:
+        raise HTTPException(status_code=422, detail=f"Invalid timezone: {timezone_name}")
+
+    today_local = datetime.now(tz).date()
+    to_resolved = to_date or today_local
+    from_resolved = from_date or (to_resolved - timedelta(days=365))
+    if to_resolved < from_resolved:
+        raise HTTPException(status_code=422, detail="`to` must not be before `from`")
+
+    try:
+        data = await SessionService.get_daily_study_time(
+            db,
+            user_id=clerk_sub,
+            from_date=from_resolved,
+            to_date=to_resolved,
+            timezone_name=timezone_name,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"❌ Failed to retrieve daily study time: {e}")
+        raise HTTPException(status_code=500, detail="Failed to retrieve daily study time")
+
+    timestamp = datetime.now(dt_timezone.utc).isoformat().replace("+00:00", "Z")
+    return DailyStudyTimeResponse(success=True, data=data, timestamp=timestamp)
 
 
 @router.get("/{session_id}", response_model=SessionGetResponse)

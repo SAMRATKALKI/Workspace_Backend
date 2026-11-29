@@ -6,7 +6,7 @@ ensuring consistent and type-safe output formatting.
 """
 
 from typing import Optional, Dict, Any, List
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from datetime import datetime
 
 
@@ -216,3 +216,31 @@ class VoiceAssistantResponse(BaseResponse):
     user_state: str = Field(..., description="Current user state")
     insights: List[str] = Field(default_factory=list, description="Insights provided")
     recommendations: List[str] = Field(default_factory=list, description="Recommendations")
+
+
+# ── Feature 3: daily study-time analytics (Consistency Over Time heatmap) ──
+
+class DailyStudyDay(BaseModel):
+    """One calendar day in the contiguous daily-study-time series."""
+    date: str = Field(..., description="Calendar day in `timezone`, YYYY-MM-DD")
+    duration_minutes: int = Field(..., ge=0, description="Total actual study minutes (1-min rounding)")
+    duration_seconds: int = Field(..., ge=0, description="Total actual study seconds")
+    sessions_count: int = Field(..., ge=0, description="Number of completed sessions that day")
+    completion_level: int = Field(..., ge=0, le=4, description="Deterministic intensity 0..4")
+
+
+class DailyStudyTimeData(BaseModel):
+    """Payload for GET /session/analytics/daily-study-time."""
+    model_config = ConfigDict(populate_by_name=True)
+
+    timezone: str
+    from_: str = Field(..., alias="from", description="Inclusive start day YYYY-MM-DD")
+    to: str = Field(..., description="Inclusive end day YYYY-MM-DD")
+    days: List[DailyStudyDay]
+    daily_target_minutes: Optional[int] = None
+    thresholds: Dict[str, Any] = Field(default_factory=dict)
+
+
+class DailyStudyTimeResponse(BaseResponse):
+    """Response model for daily study-time analytics."""
+    data: DailyStudyTimeData

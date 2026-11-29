@@ -31,6 +31,8 @@ class DailyPlanEntryInput(BaseModel):
     end_time: Optional[str] = Field(None, max_length=16)
     cells: Dict[str, Any] = Field(default_factory=dict)
     position: int = Field(0, ge=0)
+    # Preserve authoritative completion; omission must not reset to pending.
+    completed: bool = Field(default=False)
 
 
 class DailyPlanCreateRequest(BaseModel):

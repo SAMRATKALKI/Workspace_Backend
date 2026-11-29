@@ -147,6 +147,8 @@ class DailyStudyPlanRepository:
         )
         await session.flush()
         for e in entries:
+            completed = bool(e.get("completed", False) or False)
+            completed_at = e.get("completed_at")
             session.add(
                 DailyStudyPlanEntry(
                     daily_plan_id=plan.id,
@@ -155,6 +157,9 @@ class DailyStudyPlanRepository:
                     end_time=e.get("end_time"),
                     cells=e.get("cells") or {},
                     position=int(e.get("position", 0)),
+                    # Preserve authoritative completion; omission must not reset to pending.
+                    completed=completed,
+                    completed_at=completed_at if completed else None,
                 )
             )
         await session.flush()
