@@ -7,6 +7,7 @@ Contains the SQLAlchemy 2.x ORM models for the PostgreSQL persistence layer.
 from .base import Base
 from .session import Session
 from .session_event import SessionEvent
+from .session_focus_metrics import SessionFocusMetrics
 from .url_cache import UrlCache
 from .user import User
 from .user_profile import UserProfile
@@ -21,6 +22,7 @@ __all__ = [
     "Base",
     "Session",
     "SessionEvent",
+    "SessionFocusMetrics",
     "UrlCache",
     "User",
     "UserProfile",

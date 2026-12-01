@@ -420,6 +420,10 @@ class SessionService:
         clerk_configured: bool,
         focus_score: Optional[float] = None,
         fatigue_score: Optional[float] = None,
+        incident_id: Optional[str] = None,
+        event_class: Optional[str] = None,
+        dedup_key: Optional[str] = None,
+        reject_completed: bool = False,
         session: AsyncSession,
     ) -> bool:
         """Validate session ownership (Phase A contract) then persist an event.
@@ -450,8 +454,11 @@ class SessionService:
                 session_record.user_id, claims, clerk_configured
             )
 
-            await SessionEventRepository.create(
-                session,
+            # Completed sessions must not receive NEW metrics/events accidentally.
+            if reject_completed and session_record.status == "completed":
+                raise HTTPException(status_code=409, detail="Session already completed; no new events")
+
+            _event_kwargs = dict(
                 session_id=session_id,
                 user_id=session_record.user_id,
                 event_type=event_type,
@@ -460,7 +467,14 @@ class SessionService:
                 focus_score=float(focus_score) if focus_score is not None else None,
                 fatigue_score=float(fatigue_score) if fatigue_score is not None else None,
                 timestamp=datetime.now(timezone.utc),
+                incident_id=incident_id,
+                event_class=event_class,
+                dedup_key=dedup_key,
             )
+            if dedup_key:
+                await SessionEventRepository.create_idempotent(session, **_event_kwargs)
+            else:
+                await SessionEventRepository.create(session, **_event_kwargs)
             await session.commit()
 
             logger.debug(f"📊 Event recorded: {event_type} for session {session_id}")

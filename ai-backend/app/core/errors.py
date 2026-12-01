@@ -7,7 +7,10 @@ and error response formatting for consistent API behavior.
 
 import logging
 from typing import Dict, Any, Optional
-from fastapi import Request, HTTPException
+from fastapi import Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.encoders import jsonable_encoder
+import math
 from fastapi.responses import JSONResponse
 from datetime import datetime
 
@@ -135,7 +138,23 @@ async def general_exception_handler(request: Request, exc: Exception):
         JSONResponse: Generic error response
     """
     logger.error(f"❌ Unexpected error: {type(exc).__name__} - {str(exc)}", exc_info=True)
-    
+
+    # Ensure CORS headers are present even on 500s. Starlette's outermost
+    # ServerErrorMiddleware would otherwise bypass CORSMiddleware, causing
+    # browsers to report 'No Access-Control-Allow-Origin' on error responses.
+    headers = {}
+    try:
+        from app.core.config import get_settings
+        origin = request.headers.get("origin")
+        settings = get_settings()
+        allowed = getattr(settings, "allowed_origins", []) or []
+        if origin and (origin in allowed or "*" in allowed):
+            headers["Access-Control-Allow-Origin"] = origin
+            headers["Access-Control-Allow-Credentials"] = "true"
+            headers["Vary"] = "Origin"
+    except Exception:
+        pass
+
     return JSONResponse(
         status_code=500,
         content={
@@ -143,8 +162,37 @@ async def general_exception_handler(request: Request, exc: Exception):
             "error": "Internal server error",
             "error_code": "INTERNAL_ERROR",
             "timestamp": datetime.utcnow().isoformat() + "Z"
-        }
+        },
+        headers=headers
     )
+
+
+
+
+def _sanitize_for_json(obj):
+    """Recursively replace non-finite floats (NaN/Infinity) so JSON serialization can't fail."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_for_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_for_json(v) for v in obj]
+    return obj
+
+
+async def request_validation_exception_handler(request: Request, exc: RequestValidationError):
+    """422 with JSON-safe body (NaN/Infinity in `input` must not break serialization)."""
+    try:
+        raw_errors = exc.errors()
+    except Exception:
+        raw_errors = [{"type": "value_error", "loc": [], "msg": "Invalid request", "input": None}]
+    content = {
+        "success": False,
+        "error": "Validation error",
+        "detail": _sanitize_for_json(jsonable_encoder(raw_errors)),
+        "timestamp": datetime.utcnow().isoformat() + "Z",
+    }
+    return JSONResponse(status_code=422, content=_sanitize_for_json(content))
 
 
 def setup_error_handlers(app):
@@ -155,6 +203,7 @@ def setup_error_handlers(app):
         app: FastAPI application instance
     """
     app.add_exception_handler(WorkspaceException, workspace_exception_handler)
+    app.add_exception_handler(RequestValidationError, request_validation_exception_handler)
     app.add_exception_handler(Exception, general_exception_handler)
     
     logger.info("🛡️ Error handlers registered")

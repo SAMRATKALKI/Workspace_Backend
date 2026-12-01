@@ -18,7 +18,7 @@ No database tables are created by this module.
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import BigInteger, Float, ForeignKey, Index, String
+from sqlalchemy import BigInteger, Float, ForeignKey, Index, String, UniqueConstraint
 from sqlalchemy.dialects.postgresql import TIMESTAMP
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -44,10 +44,15 @@ class SessionEvent(Base):
     timestamp: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, index=True
     )
+    # Focus browser-distraction: incident correlation + event class + idempotent dedup
+    incident_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
+    event_class: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    dedup_key: Mapped[Optional[str]] = mapped_column(String(256), nullable=True, index=True)
 
     __table_args__ = (
         # Efficient access for per-user event timelines ordered by timestamp.
         Index("ix_session_events_user_id_timestamp", "user_id", "timestamp"),
+        UniqueConstraint("session_id", "dedup_key", name="uq_session_events_session_id_dedup_key"),
     )
 
     session: Mapped["Session"] = relationship(back_populates="session_events")

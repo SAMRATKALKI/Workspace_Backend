@@ -48,6 +48,9 @@ class Settings(BaseSettings):
     production_frontend_url: Optional[str] = None
     # Comma-separated explicit origins (e.g. chrome-extension://<id>) or JSON list
     chrome_extension_origins: List[str] = []
+    # Focus scoring: hard max 95 + browser distraction penalty weight (configurable).
+    focus_max_score: float = 95.0
+    focus_points_per_unique_distraction: float = 1.0
 
     allowed_origins: List[str] = [
         "https://workspace-frontend-liard.vercel.app",

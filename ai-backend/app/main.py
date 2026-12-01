@@ -51,6 +51,7 @@ from app.api.routes import (
     debug_layer2,
     study_plan,
     profile,
+    session_focus,
 )
 
 # Configure logging
@@ -170,6 +171,9 @@ def setup_routes():
     
     # Session management routes
     app.include_router(session.router)
+
+    # Focus Monitoring (camera consent + per-session focus metrics)
+    app.include_router(session_focus.router)
 
     # Study plan / timetable routes (Phase F)
     app.include_router(study_plan.router)

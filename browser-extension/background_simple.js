@@ -1580,6 +1580,7 @@ class WorkSpaceMonitor {
             }
             payload.timestamp = event.timestamp || Date.now();
 
+
             const controller = typeof AbortController === 'function' ? new AbortController() : null;
             const timeoutId = controller ? setTimeout(() => controller.abort(), 1500) : null;
 

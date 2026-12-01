@@ -43,6 +43,11 @@ class MockBackend {
     this.classificationByVideoId.set(videoId, classification);
   }
 
+  // test infra: simulate backend active-session conflict on POST /session/start
+  setSessionStartConflict(conflict) {
+    this.sessionStartConflict = !!conflict;
+  }
+
   setDefaultClassification(classification) {
     this.defaultClassification = classification;
   }
@@ -216,9 +221,34 @@ class MockBackend {
           return;
         }
 
+        // ADDITIVE (test infra only; no Layer1/2 change): support reconcile GET /session/focus/current
+        if (req.method === 'GET' && path === '/session/focus/current') {
+          if (this.activeSessionId) {
+            sendJson(res, 200, {
+              success: true, session_active: true, session_id: this.activeSessionId,
+              subject: 'WorkSpace Focus Session', duration_minutes: 60,
+              session_start: this.activeSessionStart || new Date().toISOString(),
+              elapsed_minutes: 0, target_minutes: 60, distractions_blocked: 0, productivity_score: 0.0,
+            });
+          } else {
+            sendJson(res, 200, { success: true, session_active: false, session_start: null, elapsed_minutes: 0, target_minutes: 120, distractions_blocked: 0, productivity_score: 0.0 });
+          }
+          return;
+        }
+
         if (req.method === 'POST' && path === '/session/start') {
+          // active-session conflict: return existing active session (adopted; no duplicate create)
+          if (this.sessionStartConflict && this.activeSessionId) {
+            sendJson(res, 409, {
+              success: true, error: 'active session already exists',
+              data: { session: { id: this.activeSessionId, user_id: 'guest', subject: 'WorkSpace Focus Session', goal_minutes: 60, start_time: this.activeSessionStart || new Date().toISOString(), end_time: null, average_focus: null } },
+            });
+            return;
+          }
           this.sessionCounter += 1;
           const id = `mock-session-${this.sessionCounter}`;
+          this.activeSessionId = id;
+          this.activeSessionStart = new Date().toISOString();
           sendJson(res, 200, {
             success: true,
             data: {
@@ -238,6 +268,7 @@ class MockBackend {
 
         if (req.method === 'PUT' && /^\/session\/[^/]+\/end$/.test(path)) {
           const sessionId = path.split('/')[2];
+          if (this.activeSessionId === sessionId) this.activeSessionId = null;
           sendJson(res, 200, {
             success: true,
             data: {
