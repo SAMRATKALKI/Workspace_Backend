@@ -1,0 +1,29 @@
+{
+  "name": "workspace-server",
+  "version": "0.1.0",
+  "description": "WorkSpace — Express API server",
+  "main": "app.js",
+  "scripts": {
+    "start": "node app.js",
+    "dev": "nodemon app.js",
+    "test": "echo \"No tests yet\" && exit 0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.4"
+  },
+  "keywords": [
+    "workspace",
+    "cognitive-discipline",
+    "productivity",
+    "students"
+  ],
+  "license": "MIT"
+}
