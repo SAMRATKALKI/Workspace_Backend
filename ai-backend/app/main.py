@@ -226,7 +226,7 @@ if __name__ == "__main__":
     logger.info("📊 Session management enabled")
     
     uvicorn.run(
-        "main:app",
+        "app.main:app",
         host="0.0.0.0",
         port=settings.python_port,
         reload=settings.debug,
