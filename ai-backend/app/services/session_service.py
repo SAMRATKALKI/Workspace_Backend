@@ -748,3 +748,158 @@ async def _get_daily_study_time(
 
 # `get_daily_study_time` exposed on SessionService.
 SessionService.get_daily_study_time = _get_daily_study_time  # type: ignore[attr-defined]
+
+
+async def _get_study_capacity_growth(
+    session: AsyncSession,
+    *,
+    user_id: str,
+    timezone_name: str = "UTC",
+    n_parts: int = 4,
+) -> Dict[str, Any]:
+    """Return per-day Study Capacity Growth from PostgreSQL; no fabricated data.
+
+    FocusScore = average non-NULL session_focus_metrics.focus_score for the day.
+    StudyTime = actual completed duration for the day. StudyTimeAttainment =
+    min(100, minutes / target_daily_minutes * 100), NULL when no target.
+    PI = sqrt(FocusScore * StudyTimeAttainment), NULL unless both are present.
+    """
+    try:
+        tz = ZoneInfo(timezone_name)
+    except Exception as exc:
+        raise ValueError(f"Invalid timezone: {timezone_name}") from exc
+
+    if n_parts < 1:
+        raise ValueError("n_parts must be positive")
+
+    local_now = datetime.now(tz)
+    to_date = local_now.date()
+    from_date = to_date - timedelta(days=n_parts - 1)
+
+    target_minutes: Optional[int] = None
+    internal_user = await UserRepository.get_by_clerk_user_id(session, user_id)
+    if internal_user is not None:
+        goal = await StudyGoalRepository.get_by_user_id(session, internal_user.id)
+        if goal is not None and goal.target_daily_minutes is not None:
+            target_minutes = int(goal.target_daily_minutes)
+
+    sql = text(
+        """
+        SELECT
+            d.day::date AS day,
+            a.focus_score,
+            COALESCE(a.study_time_minutes, 0)::double precision AS study_time_minutes,
+            COALESCE(a.sessions_count, 0)::int AS sessions_count
+        FROM generate_series(
+                CAST(:from_date AS date),
+                CAST(:to_date AS date),
+                interval '1 day'
+             ) AS d(day)
+        LEFT JOIN (
+            SELECT
+                (s.start_time AT TIME ZONE :tz)::date AS day,
+                AVG(sfm.focus_score) FILTER (WHERE sfm.focus_score IS NOT NULL) AS focus_score,
+                SUM(GREATEST(EXTRACT(EPOCH FROM (s.end_time - s.start_time)) / 60.0, 0)) AS study_time_minutes,
+                COUNT(DISTINCT s.id)::int AS sessions_count
+            FROM sessions s
+            LEFT JOIN session_focus_metrics sfm ON sfm.session_id = s.id
+            WHERE s.user_id = :user_id
+              AND s.status = 'completed'
+              AND s.end_time IS NOT NULL
+              AND s.end_time > s.start_time
+              AND (s.start_time AT TIME ZONE :tz)::date
+                  BETWEEN CAST(:from_date AS date) AND CAST(:to_date AS date)
+            GROUP BY (s.start_time AT TIME ZONE :tz)::date
+        ) a ON a.day = d.day::date
+        ORDER BY d.day ASC
+        """
+    )
+
+    result = await session.execute(
+        sql,
+        {
+            "user_id": user_id,
+            "tz": timezone_name,
+            "from_date": from_date,
+            "to_date": to_date,
+        },
+    )
+    rows = result.fetchall()
+
+    days: List[Dict[str, Any]] = []
+    history: List[Dict[str, Any]] = []
+    previous_pi: Optional[float] = None
+    for row in rows:
+        day_val = row[0]
+        focus_score = row[1]
+        study_time_minutes = float(row[2] or 0.0)
+        sessions_count = int(row[3] or 0)
+
+        if isinstance(day_val, datetime):
+            day_str = day_val.date().isoformat()
+        elif isinstance(day_val, date):
+            day_str = day_val.isoformat()
+        else:
+            day_str = str(day_val)[:10]
+
+        focus_score_val = float(focus_score) if focus_score is not None else None
+        if target_minutes is not None and target_minutes > 0:
+            study_time_attainment = min(100.0, (study_time_minutes / float(target_minutes)) * 100.0)
+        else:
+            study_time_attainment = None
+
+        if focus_score_val is not None and study_time_attainment is not None:
+            pi = (focus_score_val * study_time_attainment) ** 0.5
+        else:
+            pi = None
+
+        point = {
+            "date": day_str,
+            "focus_score": focus_score_val,
+            "study_time_minutes": study_time_minutes,
+            "sessions_count": sessions_count,
+            "daily_target_minutes": target_minutes,
+            "study_time_attainment": study_time_attainment,
+            "pi": pi,
+        }
+        days.append(point)
+
+        diff = None
+        if pi is not None and previous_pi is not None:
+            diff = pi - previous_pi
+        history.append(
+            {
+                **point,
+                "period": f"DAY {len(history) + 1}",
+                "studyTime": study_time_minutes / 60.0,
+                "focusScore": focus_score_val,
+                "productivityIndex": pi,
+                "diff": diff,
+            }
+        )
+        previous_pi = pi
+
+    current_score = history[-1]["productivityIndex"] if history else None
+    latest_pi = current_score
+    week_trend = None
+    if latest_pi is not None:
+        first_pi = history[0]["productivityIndex"]
+        if first_pi not in (None, 0):
+            week_trend = ((latest_pi - first_pi) / first_pi) * 100.0
+
+    return {
+        "timezone": timezone_name,
+        "from": from_date.isoformat(),
+        "start_date": from_date.isoformat(),
+        "to": to_date.isoformat(),
+        "n_parts": n_parts,
+        "daily_target_minutes": target_minutes,
+        "currentScore": current_score,
+        "weekTrend": week_trend,
+        "history": history,
+        "days": days,
+    }
+
+
+# `get_study_capacity_growth` exposed on SessionService.
+SessionService.get_study_capacity_growth = _get_study_capacity_growth  # type: ignore[attr-defined]

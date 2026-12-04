@@ -373,3 +373,35 @@ async def end_session(
     except Exception as e:
         logger.error(f"❌ Failed to end session: {e}")
         raise HTTPException(status_code=500, detail="Failed to end session")
+
+
+@router.get("/analytics/study-capacity-growth")
+async def get_study_capacity_growth(
+    timezone_name: str = Query("UTC", alias="timezone"),
+    period: Optional[int] = Query(None, alias="period"),
+    caller=Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Study Capacity Growth (real PostgreSQL; no fabricated data).
+
+    FocusScore per day = AVG(session_focus_metrics.focus_score) (0..95; NULL excluded; NULL if none).
+    StudyTime = actual completed duration. StudyTimeAttainment=min(100,minutes/target*100) (NULL if no target).
+    PI = sqrt(FocusScore * StudyTimeAttainment) (NULL unless both). Periods 1/7/14/30; daily averages.
+    Scoped to verified Clerk `claims.sub`. timezone IANA. NOTE: registered BEFORE /{session_id}? (path /session/analytics/...).
+    """
+    claims = caller or {}
+    clerk_sub = claims.get("sub")
+    if not clerk_sub:
+        raise HTTPException(status_code=401, detail="Invalid or missing authentication token", headers={"WWW-Authenticate": "Bearer"})
+    try:
+        data = await SessionService.get_study_capacity_growth(
+            db, user_id=str(clerk_sub), timezone_name=timezone_name, n_parts=4,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"❌ Failed to compute study capacity growth: {e}")
+        raise HTTPException(status_code=500, detail="Failed to compute study capacity growth")
+    return {"success": True, "data": data}

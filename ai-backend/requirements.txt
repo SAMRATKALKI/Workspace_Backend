@@ -22,6 +22,20 @@ requests==2.31.0
 # Image Processing (for posture/screen analysis)
 Pillow==10.1.0
 
+# Computer Vision / MediaPipe
+numpy==1.26.4
+opencv-python==4.8.1.78
+mediapipe==0.10.32
+
+# TensorFlow / Keras (Layer 2 Youtube-Video-Filter)
+tensorflow==2.21.0
+scikit-learn==1.3.0
+nltk==3.10.4
+pandas==2.2.3
+joblib==1.3.2
+youtube-transcript-api==1.2.4
+streamlit==1.51.0
+
 # Computer Vision (for posture detection - optional)
 # opencv-python==4.8.1.78
 # mediapipe==0.10.9
